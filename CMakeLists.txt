@@ -42,6 +42,11 @@ include(CTest)
 set(CABLE_ATTACHMENT_REGISTRY_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/CableAttachmentRegistry"
     CACHE STRING "Install destination of the Cable Attachment Registry CMake package files")
 
+# Windows finds the shared library beside the program that uses it.
+if(WIN32 AND BUILD_SHARED_LIBS AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+endif()
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -188,8 +193,8 @@ set_target_properties(cable_registry PROPERTIES
 
 if(BUILD_SHARED_LIBS)
   set_target_properties(cable_registry PROPERTIES CXX_VISIBILITY_PRESET hidden)
-  target_compile_definitions(cable_registry PRIVATE CABLE_REGISTRY_BUILD_SHARED)
-  target_compile_definitions(cable_registry INTERFACE CABLE_REGISTRY_SHARED)
+  set_target_properties(cable_registry PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  target_compile_definitions(cable_registry PUBLIC CABLE_REGISTRY_SHARED)
 endif()
 
 target_include_directories(cable_registry
@@ -200,6 +205,9 @@ target_include_directories(cable_registry
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 target_compile_features(cable_registry PUBLIC cxx_std_20)
+
+find_package(Threads REQUIRED)
+target_link_libraries(cable_registry PUBLIC Threads::Threads)
 
 if(WIN32)
   # Winsock for the publisher transport. PRIVATE: a static consumer still
@@ -256,6 +264,10 @@ if(BUILD_TESTING AND CABLE_ATTACHMENT_REGISTRY_BUILD_TESTS)
     add_library(cable_registry_test_support STATIC ${CABLE_ATTACHMENT_REGISTRY_TEST_SUPPORT_SOURCES})
     set_target_properties(cable_registry_test_support PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(cable_registry_test_support PUBLIC cable_registry)
+    if(WIN32)
+      # The helpers open sockets of their own; a shared library keeps its Winsock private.
+      target_link_libraries(cable_registry_test_support PRIVATE ws2_32)
+    endif()
     target_include_directories(cable_registry_test_support PUBLIC
       "${CMAKE_CURRENT_SOURCE_DIR}/tests"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/support")
@@ -264,6 +276,10 @@ if(BUILD_TESTING AND CABLE_ATTACHMENT_REGISTRY_BUILD_TESTS)
 
   foreach(test_source IN LISTS CABLE_ATTACHMENT_REGISTRY_TEST_SOURCES)
     get_filename_component(test_stem "${test_source}" NAME_WE)
+    if(test_stem STREQUAL "test_multiprocess" AND NOT (TARGET cable-registry-daemon AND TARGET cable-registry-cli))
+      # This suite starts the tools; without them there is nothing to run.
+      continue()
+    endif()
     string(REGEX REPLACE "^test_" "" test_suffix "${test_stem}")
     set(test_target "cable-registry-test-${test_suffix}")
 
@@ -285,6 +301,27 @@ if(BUILD_TESTING AND CABLE_ATTACHMENT_REGISTRY_BUILD_TESTS)
     endif()
   endforeach()
 
+  # One program per subject of the contract.
+  foreach(subject IN ITEMS codec store transport ingest model cli queries snapshot)
+    set(test_target "test_contract_${subject}")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/${test_target}.cpp")
+      continue()
+    endif()
+    if(subject STREQUAL "cli" AND NOT TARGET cable-registry-cli)
+      continue()
+    endif()
+    cable_attachment_registry_add_executable(${test_target}
+      tests/contract/end_children.cpp tests/contract/${test_target}.cpp)
+    target_link_libraries(${test_target} PRIVATE cable_registry_test_support)
+    if(TARGET cable-registry-daemon AND TARGET cable-registry-cli)
+      target_compile_definitions(${test_target} PRIVATE
+        CABLE_REGISTRY_DAEMON_EXE="$<TARGET_FILE:cable-registry-daemon>"
+        CABLE_REGISTRY_CLI_EXE="$<TARGET_FILE:cable-registry-cli>")
+      add_dependencies(${test_target} cable-registry-daemon cable-registry-cli)
+    endif()
+    add_test(NAME ${test_target} COMMAND ${test_target})
+  endforeach()
+
   if(CABLE_ATTACHMENT_REGISTRY_BUILD_PACKAGE_CONSUMER_TEST AND NOT CABLE_ATTACHMENT_REGISTRY_SANITIZERS)
     add_test(NAME cable-registry-test-package-consumer
              COMMAND ${CMAKE_COMMAND}
@@ -292,6 +329,10 @@ if(BUILD_TESTING AND CABLE_ATTACHMENT_REGISTRY_BUILD_TESTS)
                      -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
                      -D "WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package-consumer-check"
                      -D "CONFIG=$<CONFIG>"
+                     -D "GENERATOR=${CMAKE_GENERATOR}"
+                     -D "CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                     -D "INSTALL_CMAKEDIR=${CABLE_ATTACHMENT_REGISTRY_INSTALL_CMAKEDIR}"
+                     -D "INSTALL_BINDIR=${CMAKE_INSTALL_BINDIR}"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageConsumerCheck.cmake")
   endif()
 endif()

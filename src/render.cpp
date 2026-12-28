@@ -10,19 +10,53 @@
 
 #include "cable_registry/render.hpp"
 
+#include <charconv>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace cable_registry {
 namespace {
 
+/// Bytes of the well formed UTF-8 sequence that starts at @p index, or zero
+/// when there is none.
+std::size_t utf8_length(std::string_view text, std::size_t index) {
+  const auto in_range = [&](std::size_t offset, unsigned low, unsigned high) {
+    if (index + offset >= text.size()) {
+      return false;
+    }
+    const unsigned value = static_cast<unsigned char>(text[index + offset]);
+    return value >= low && value <= high;
+  };
+  const unsigned lead = static_cast<unsigned char>(text[index]);
+  if (lead < 0x80) {
+    return 1;
+  }
+  if (lead >= 0xC2 && lead <= 0xDF) {
+    return in_range(1, 0x80, 0xBF) ? 2 : 0;
+  }
+  if (lead >= 0xE0 && lead <= 0xEF) {
+    return in_range(1, lead == 0xE0 ? 0xA0u : 0x80u, lead == 0xED ? 0x9Fu : 0xBFu) && in_range(2, 0x80, 0xBF) ? 3 : 0;
+  }
+  if (lead >= 0xF0 && lead <= 0xF4) {
+    return in_range(1, lead == 0xF0 ? 0x90u : 0x80u, lead == 0xF4 ? 0x8Fu : 0xBFu) && in_range(2, 0x80, 0xBF) &&
+                   in_range(3, 0x80, 0xBF)
+               ? 4
+               : 0;
+  }
+  return 0;
+}
+
 void write_escaped(std::string& out, std::string_view text) {
   static const char kDigits[] = "0123456789abcdef";
   out += '"';
-  for (const char character : text) {
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const char character = text[index];
     switch (character) {
       case '"':
         out += "\\\"";
@@ -44,8 +78,13 @@ void write_escaped(std::string& out, std::string_view text) {
           out += "\\u00";
           out += kDigits[(static_cast<unsigned char>(character) >> 4) & 0xFu];
           out += kDigits[static_cast<unsigned char>(character) & 0xFu];
+        } else if (const std::size_t length = utf8_length(text, index); length != 0) {
+          out += text.substr(index, length);
+          index += length - 1;
         } else {
-          out += character;
+          // Labels are arbitrary bytes and a JSON document is UTF-8: a byte
+          // that belongs to no sequence is shown as the replacement character.
+          out += "\\ufffd";
         }
         break;
     }
@@ -165,6 +204,26 @@ void write_port_view(JsonWriter& writer, const PortView& value) {
   write_note_array(writer, "conflicts", value.conflicts);
   write_claim_array(writer, "emptinessClaims", value.emptiness_claims);
   writer.field("emptinessClaimsTotal", static_cast<std::uint64_t>(value.emptiness_claims_total));
+  writer.end_object();
+}
+
+void write_endpoint_view(JsonWriter& writer, const EndpointView& value) {
+  writer.begin_object();
+  writer.field("endpoint", value.id.to_hex());
+  writer.field("kind", to_string(value.kind));
+  writer.field("name", value.name);
+  writer.field("administrativeLocation", value.administrative_location);
+  writer.field("portCount", static_cast<std::uint64_t>(value.port_count));
+  writer.key("defaultPortCapability");
+  writer.begin_object();
+  write_port_capability(writer, value.default_port_capability);
+  writer.end_object();
+  writer.key("ports");
+  writer.begin_array();
+  for (const PortView& port : value.ports) {
+    write_port_view(writer, port);
+  }
+  writer.end_array();
   writer.end_object();
 }
 
@@ -369,8 +428,16 @@ void JsonWriter::number(std::int64_t value) {
 }
 
 void JsonWriter::number(double value) {
+  if (!std::isfinite(value)) {
+    // JSON has no word for it.
+    null();
+    return;
+  }
   prepare_value();
-  out_ += std::to_string(value);
+  // The shortest text that reads back as the same value, whatever the locale.
+  char digits[32];
+  const std::to_chars_result written = std::to_chars(digits, digits + sizeof(digits), value);
+  out_.append(digits, written.ptr);
 }
 
 void JsonWriter::boolean(bool value) {
@@ -485,23 +552,7 @@ std::string to_json(const ObjectView& value) {
 
 std::string to_json(const EndpointView& value) {
   JsonWriter writer;
-  writer.begin_object();
-  writer.field("endpoint", value.id.to_hex());
-  writer.field("kind", to_string(value.kind));
-  writer.field("name", value.name);
-  writer.field("administrativeLocation", value.administrative_location);
-  writer.field("portCount", static_cast<std::uint64_t>(value.port_count));
-  writer.key("defaultPortCapability");
-  writer.begin_object();
-  write_port_capability(writer, value.default_port_capability);
-  writer.end_object();
-  writer.key("ports");
-  writer.begin_array();
-  for (const PortView& port : value.ports) {
-    write_port_view(writer, port);
-  }
-  writer.end_array();
-  writer.end_object();
+  write_endpoint_view(writer, value);
   return writer.take();
 }
 
@@ -521,13 +572,7 @@ std::string to_json(const TopologyView& value) {
   writer.key("endpoints");
   writer.begin_array();
   for (const EndpointView& endpoint : value.endpoints) {
-    writer.begin_object();
-    writer.field("endpoint", endpoint.id.to_hex());
-    writer.field("kind", to_string(endpoint.kind));
-    writer.field("name", endpoint.name);
-    writer.field("administrativeLocation", endpoint.administrative_location);
-    writer.field("portCount", static_cast<std::uint64_t>(endpoint.port_count));
-    writer.end_object();
+    write_endpoint_view(writer, endpoint);
   }
   writer.end_array();
   writer.key("ports");
@@ -968,6 +1013,83 @@ bool parse_flat_json(std::string_view text, std::vector<std::pair<std::string, s
       ++index;
     }
   };
+  auto read_code_unit = [&](std::uint32_t& unit) {
+    const std::size_t end = index + 4;
+    if (end > text.size()) {
+      return false;
+    }
+    const std::from_chars_result read = std::from_chars(text.data() + index, text.data() + end, unit, 16);
+    index = end;
+    return read.ec == std::errc() && read.ptr == text.data() + end;
+  };
+  auto append_utf8 = [](std::string& value, std::uint32_t point) {
+    if (point < 0x80) {
+      value += static_cast<char>(point);
+      return;
+    }
+    if (point < 0x800) {
+      value += static_cast<char>(0xC0u | (point >> 6));
+    } else {
+      if (point < 0x10000) {
+        value += static_cast<char>(0xE0u | (point >> 12));
+      } else {
+        value += static_cast<char>(0xF0u | (point >> 18));
+        value += static_cast<char>(0x80u | ((point >> 12) & 0x3Fu));
+      }
+      value += static_cast<char>(0x80u | ((point >> 6) & 0x3Fu));
+    }
+    value += static_cast<char>(0x80u | (point & 0x3Fu));
+  };
+  // Positioned behind the backslash.
+  auto read_escape = [&](std::string& value) {
+    if (index >= text.size()) {
+      return false;
+    }
+    const char kind = text[index++];
+    switch (kind) {
+      case 'n':
+        value += '\n';
+        return true;
+      case 't':
+        value += '\t';
+        return true;
+      case 'r':
+        value += '\r';
+        return true;
+      case 'b':
+        value += '\b';
+        return true;
+      case 'f':
+        value += '\f';
+        return true;
+      case '"':
+      case '\\':
+      case '/':
+        value += kind;
+        return true;
+      case 'u':
+        break;
+      default:
+        return false;
+    }
+    std::uint32_t point = 0;
+    if (!read_code_unit(point) || (point >= 0xDC00 && point < 0xE000)) {
+      return false;
+    }
+    if (point >= 0xD800 && point < 0xDC00) {
+      std::uint32_t low = 0;
+      if (text.substr(index, 2) != "\\u") {
+        return false;
+      }
+      index += 2;
+      if (!read_code_unit(low) || low < 0xDC00 || low >= 0xE000) {
+        return false;
+      }
+      point = 0x10000 + ((point - 0xD800) << 10) + (low - 0xDC00);
+    }
+    append_utf8(value, point);
+    return true;
+  };
   auto read_string = [&](std::string& value) {
     if (index >= text.size() || text[index] != '"') {
       return false;
@@ -975,29 +1097,14 @@ bool parse_flat_json(std::string_view text, std::vector<std::pair<std::string, s
     ++index;
     value.clear();
     while (index < text.size() && text[index] != '"') {
-      if (text[index] == '\\' && index + 1 < text.size()) {
+      if (static_cast<unsigned char>(text[index]) < 0x20) {
+        return false;
+      }
+      if (text[index] == '\\') {
         ++index;
-        switch (text[index]) {
-          case 'n':
-            value += '\n';
-            break;
-          case 't':
-            value += '\t';
-            break;
-          case 'r':
-            value += '\r';
-            break;
-          case '"':
-            value += '"';
-            break;
-          case '\\':
-            value += '\\';
-            break;
-          default:
-            value += text[index];
-            break;
+        if (!read_escape(value)) {
+          return false;
         }
-        ++index;
         continue;
       }
       value += text[index];
@@ -1009,18 +1116,54 @@ bool parse_flat_json(std::string_view text, std::vector<std::pair<std::string, s
     ++index; // closing quote
     return true;
   };
-  auto read_scalar = [&](std::string& value) {
+  auto read_digits = [&]() {
     const std::size_t start = index;
-    while (index < text.size() && text[index] != ',' && text[index] != '}' && text[index] != ']') {
+    while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
       ++index;
     }
-    std::size_t end = index;
-    while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
-                           text[end - 1] == '\r')) {
-      --end;
+    return index - start;
+  };
+  // A number, true, false or null.
+  auto read_scalar = [&](std::string& value) {
+    const std::size_t start = index;
+    for (const std::string_view word : {std::string_view("true"), std::string_view("false"), std::string_view("null")}) {
+      if (text.substr(index, word.size()) == word) {
+        index += word.size();
+        value.assign(word);
+        return true;
+      }
     }
-    value.assign(text.substr(start, end - start));
+    if (index < text.size() && text[index] == '-') {
+      ++index;
+    }
+    const std::size_t first = index;
+    const std::size_t whole = read_digits();
+    if (whole == 0 || (whole > 1 && text[first] == '0')) {
+      return false;
+    }
+    if (index < text.size() && text[index] == '.') {
+      ++index;
+      if (read_digits() == 0) {
+        return false;
+      }
+    }
+    if (index < text.size() && (text[index] == 'e' || text[index] == 'E')) {
+      ++index;
+      if (index < text.size() && (text[index] == '+' || text[index] == '-')) {
+        ++index;
+      }
+      if (read_digits() == 0) {
+        return false;
+      }
+    }
+    value.assign(text.substr(start, index - start));
     return true;
+  };
+  // Nothing but space may follow the object.
+  auto at_end = [&]() {
+    ++index;
+    skip_space();
+    return index == text.size();
   };
 
   skip_space();
@@ -1030,7 +1173,7 @@ bool parse_flat_json(std::string_view text, std::vector<std::pair<std::string, s
   ++index;
   skip_space();
   if (index < text.size() && text[index] == '}') {
-    return true;
+    return at_end();
   }
   while (index < text.size()) {
     skip_space();
@@ -1059,7 +1202,7 @@ bool parse_flat_json(std::string_view text, std::vector<std::pair<std::string, s
       continue;
     }
     if (index < text.size() && text[index] == '}') {
-      return true;
+      return at_end();
     }
     return false;
   }

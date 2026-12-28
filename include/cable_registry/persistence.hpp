@@ -25,8 +25,8 @@ namespace cable_registry {
 enum class RecoveryPolicy : std::uint8_t {
   /// Refuse to open on any damage. The default.
   Strict = 0,
-  /// Discard a damaged tail and open the intact prefix. Damage anywhere other
-  /// than the tail is still fatal.
+  /// Keep the records in front of the damage and discard everything from there
+  /// on. A damaged header is still fatal.
   SalvagePrefix,
 };
 
@@ -52,7 +52,9 @@ CABLE_REGISTRY_API const char* to_string(RecordKind value) noexcept;
 /// allocation happens.
 struct StoreOptions {
   std::filesystem::path path;
-  /// Largest single record payload accepted. A larger frame is a corruption.
+  /// Largest single record payload accepted. A larger frame is a corruption. The
+  /// state image of a compaction is one record that holds the whole registry; it
+  /// is bounded by Encoder::kMaxEncodedBytes when that is more.
   std::uint64_t max_record_bytes = 1u << 20;
   /// Log size that triggers a caller-driven compaction opportunity.
   std::uint64_t max_log_bytes = 256ull << 20;

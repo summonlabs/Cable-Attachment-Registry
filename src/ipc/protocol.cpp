@@ -54,7 +54,8 @@ void store_u64(std::span<std::byte> out, std::size_t offset, std::uint64_t value
 std::uint16_t load_u16(std::span<const std::byte> in, std::size_t offset) noexcept {
   std::uint16_t value = 0;
   for (int index = 0; index < 2; ++index) {
-    value |= static_cast<std::uint16_t>(in[offset + static_cast<std::size_t>(index)]) << (index * 8);
+    value = static_cast<std::uint16_t>(
+        value | (std::to_integer<unsigned>(in[offset + static_cast<std::size_t>(index)]) << (index * 8)));
   }
   return value;
 }
@@ -214,6 +215,9 @@ Outcome<void> decode_frame_header(std::span<const std::byte> header,
       crc32c(std::span<const std::byte>(header.data(), kHeaderChecksumOffset))) {
     return make_error(ErrorCode::ProtocolViolation, "the frame header checksum does not match");
   }
+  // From here on the header is what the peer wrote, so a refusal can name the
+  // request it answers.
+  request_id = load_u64(header, 12);
   const std::uint16_t version = load_u16(header, 4);
   if (version != static_cast<std::uint16_t>(kProtocolVersion)) {
     return make_error(ErrorCode::UnsupportedVersion,
@@ -231,8 +235,11 @@ Outcome<void> decode_frame_header(std::span<const std::byte> header,
                           std::to_string(max_payload_bytes) + " byte limit");
   }
   type = static_cast<MessageType>(raw_type);
-  request_id = load_u64(header, 12);
   return Outcome<void>();
+}
+
+bool payload_matches_header(std::span<const std::byte> header, std::span<const std::byte> payload) noexcept {
+  return header.size() == kFrameHeaderBytes && crc32c(payload) == load_u32(header, 20);
 }
 
 Outcome<Frame> decode_frame(std::span<const std::byte> data, std::uint32_t max_payload_bytes) {

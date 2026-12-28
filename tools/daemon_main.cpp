@@ -9,11 +9,14 @@
 // a client asks it to, or when the process is terminated; there is no watchdog
 // and no timeout anywhere.
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "cable_registry/cable_attachment_registry.hpp"
@@ -33,20 +36,17 @@ void usage() {
                "  --no-fsync              do not flush to stable storage before acknowledging\n"
                "  --salvage               open a damaged log by discarding its damaged tail\n"
                "  --no-shutdown           refuse a remote shutdown request\n"
-               "  --quiet                 do not print the readiness line\n");
+               "  --quiet                 print only the readiness line\n");
 }
 
 bool parse_u32(const char* text, std::uint32_t& out) {
   if (text == nullptr || *text == '\0') {
     return false;
   }
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(text, &end, 10);
-  if (end == nullptr || *end != '\0') {
-    return false;
-  }
-  out = static_cast<std::uint32_t>(value);
-  return true;
+  // Digits only and the whole word: no sign, no blanks, no value that wraps.
+  const char* const end = text + std::strlen(text);
+  const std::from_chars_result parsed = std::from_chars(text, end, out, 10);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
 } // namespace
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
       }
       bind_address = value;
     } else if (argument == "--port") {
-      if (!next(value) || !parse_u32(value, port)) {
+      if (!next(value) || !parse_u32(value, port) || port > std::numeric_limits<std::uint16_t>::max()) {
         usage();
         return 2;
       }

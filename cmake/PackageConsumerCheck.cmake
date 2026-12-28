@@ -26,9 +26,24 @@ if(NOT install_result EQUAL 0)
   message(FATAL_ERROR "cmake --install failed (${install_result})\n${install_output}\n${install_error}")
 endif()
 
-set(config_file "${prefix}/lib/cmake/CableAttachmentRegistry/CableAttachmentRegistryConfig.cmake")
+if(NOT DEFINED INSTALL_CMAKEDIR)
+  set(INSTALL_CMAKEDIR "lib/cmake/CableAttachmentRegistry")
+endif()
+set(config_file "${prefix}/${INSTALL_CMAKEDIR}/CableAttachmentRegistryConfig.cmake")
 if(NOT EXISTS "${config_file}")
   message(FATAL_ERROR "the installed package config was not found at ${config_file}")
+endif()
+
+# The consumer is built with the tools that built the package.
+set(toolchain "")
+if(DEFINED GENERATOR)
+  list(APPEND toolchain -G "${GENERATOR}")
+endif()
+if(DEFINED CXX_COMPILER)
+  list(APPEND toolchain -D "CMAKE_CXX_COMPILER=${CXX_COMPILER}")
+endif()
+if(WIN32 AND DEFINED INSTALL_BINDIR)
+  set(ENV{PATH} "${prefix}/${INSTALL_BINDIR};$ENV{PATH}")
 endif()
 
 message(STATUS "configuring the downstream consumer against ${prefix}")
@@ -36,6 +51,7 @@ execute_process(
   COMMAND "${CMAKE_COMMAND}"
           -S "${CONSUMER_SOURCE_DIR}"
           -B "${consumer_build}"
+          ${toolchain}
           -D "CMAKE_PREFIX_PATH=${prefix}"
           -D "CMAKE_BUILD_TYPE=${CONFIG}"
   RESULT_VARIABLE configure_result

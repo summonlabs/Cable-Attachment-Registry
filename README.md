@@ -131,7 +131,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Options (all default `ON` except the last two):
+Options (all default `ON` except `CABLE_ATTACHMENT_REGISTRY_SANITIZERS`):
 
 | Option | Meaning |
 | --- | --- |
@@ -224,7 +224,10 @@ cable-registry-cli --store registry.log snapshot --out graph.bin
 `--time-base <unix-nanos>` derives observation times from a fixed base instead of
 the wall clock, which makes a scripted publication reproducible and lets two
 independent runs produce the same canonical digest. Without it the CLI stamps
-the real clock. Run either tool with `--help` for the full command list.
+the real clock. Evidence is published by a script, because every record needs a
+source that was opened before it. A query never creates a store: it fails when
+there is none at the given path. Run either tool with `--help` for the full
+command list.
 
 ## Transport
 
@@ -319,7 +322,8 @@ written field.
 
 ## Tests
 
-Eleven suites, all dependency-free and all timeout-free:
+Eleven suites and one contract suite per subject, all dependency-free and all
+timeout-free:
 
 | Suite | What it proves |
 | --- | --- |
@@ -334,6 +338,7 @@ Eleven suites, all dependency-free and all timeout-free:
 | `test_ipc` | Frame round trip and tamper detection on every byte, loopback publication and query, typed failures, concurrent clients, shutdown, protocol violations |
 | `test_multiprocess` | Independent OS processes: concurrent publishers reaching the same graph, a hard kill followed by restart, a restarted publisher fencing its previous incarnation, a damaged store refused by a fresh process |
 | `cable-registry-test-package-consumer` | Installing the package and building and running a standalone find_package consumer |
+| `test_contract_*` | The promises of this document and of the headers, one case per promise |
 
 Threads are not used as a multiprocess proof anywhere. The process tests start
 real executables, read their readiness line from a pipe, kill them outright at

@@ -1,6 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 # The runtime has no third-party dependencies: it is C++20 and the standard
 # library only. On Windows a static consumer still needs the socket library

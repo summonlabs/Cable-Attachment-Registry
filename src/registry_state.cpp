@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "cable_registry/codec.hpp"
+#include "cable_registry/digest.hpp"
 #include "cable_registry/limits.hpp"
 #include "cable_registry/serialization.hpp"
 #include "cable_registry/version.hpp"
@@ -67,20 +68,39 @@ bool decode_attestation(Decoder& in, Attestation& out) {
   return true;
 }
 
+/// Version of the state image. Version 2 adds the values of the superseded
+/// records, which history answers need. Version 1 is still read, and is written
+/// when the longer image does not fit into one encoder.
+constexpr std::uint32_t kStateImageWithoutHistoryValues = 1;
+constexpr std::uint32_t kStateImageVersion = 2;
+
 template <class T, class EncodeValue>
-void encode_folded(Encoder& out, const Folded<T>& folded, EncodeValue encode_value, const Limits& limits) {
+void encode_folded(Encoder& out,
+                   const Folded<T>& folded,
+                   EncodeValue encode_value,
+                   const Limits& limits,
+                   std::uint32_t version) {
   encode_attestation(out, folded.meta, limits);
   encode_value(out, folded.value);
   out.u32(static_cast<std::uint32_t>(folded.superseded.size()));
-  for (const Attestation& attestation : folded.superseded) {
-    encode_attestation(out, attestation, limits);
+  for (const auto& superseded : folded.superseded) {
+    encode_attestation(out, superseded, limits);
+    if (version >= kStateImageVersion) {
+      out.boolean(superseded.value_known);
+      if (superseded.value_known) {
+        encode_value(out, superseded.value);
+      }
+    }
   }
   out.u32(folded.history_dropped);
 }
 
 template <class T, class DecodeValue>
-bool decode_folded(Decoder& in, const Limits& limits, std::uint32_t max_history, Folded<T>& out, DecodeValue decode_value) {
-  (void)limits;
+bool decode_folded(Decoder& in,
+                   std::uint32_t max_history,
+                   Folded<T>& out,
+                   DecodeValue decode_value,
+                   std::uint32_t version) {
   Folded<T> staged;
   if (!decode_attestation(in, staged.meta)) {
     return false;
@@ -96,6 +116,14 @@ bool decode_folded(Decoder& in, const Limits& limits, std::uint32_t max_history,
   for (std::uint32_t index = 0; index < superseded_count; ++index) {
     if (!decode_attestation(in, staged.superseded[index])) {
       return false;
+    }
+    if (version >= kStateImageVersion) {
+      if (!in.boolean(staged.superseded[index].value_known)) {
+        return false;
+      }
+      if (staged.superseded[index].value_known && !decode_value(staged.superseded[index].value)) {
+        return false;
+      }
     }
   }
   if (!in.u32(staged.history_dropped)) {
@@ -300,14 +328,15 @@ void encode_group(Encoder& out,
                   const std::map<PrimaryKey, std::map<SourceIncarnationKey, Folded<T>>>& groups,
                   EncodePrimary encode_primary,
                   EncodeValue encode_value,
-                  const Limits& limits) {
+                  const Limits& limits,
+                  std::uint32_t version) {
   out.u32(static_cast<std::uint32_t>(groups.size()));
   for (const auto& entry : groups) {
     encode_primary(out, entry.first);
     out.u32(static_cast<std::uint32_t>(entry.second.size()));
     for (const auto& folded : entry.second) {
       encode_owner(out, folded.first);
-      encode_folded(out, folded.second, encode_value, limits);
+      encode_folded(out, folded.second, encode_value, limits, version);
     }
   }
 }
@@ -315,13 +344,15 @@ void encode_group(Encoder& out,
 template <class PrimaryKey, class T, class DecodePrimary, class DecodeValue>
 bool decode_group(Decoder& in,
                   const Limits& limits,
-                  std::uint32_t max_primary,
-                  std::uint32_t max_owners,
+                  std::uint32_t version,
                   std::map<PrimaryKey, std::map<SourceIncarnationKey, Folded<T>>>& out,
                   DecodePrimary decode_primary,
                   DecodeValue decode_value) {
+  // The registry keeps a record per source incarnation, and records about
+  // things that are not registered yet, so no limit bounds these counts. The
+  // image can only hold as many entries as it has bytes.
   std::uint32_t primary_count = 0;
-  if (!in.u32(primary_count) || primary_count > max_primary) {
+  if (!in.u32(primary_count) || primary_count > in.remaining()) {
     return false;
   }
   std::map<PrimaryKey, std::map<SourceIncarnationKey, Folded<T>>> staged;
@@ -331,7 +362,7 @@ bool decode_group(Decoder& in,
       return false;
     }
     std::uint32_t owner_count = 0;
-    if (!in.u32(owner_count) || owner_count > max_owners) {
+    if (!in.u32(owner_count) || owner_count > in.remaining()) {
       return false;
     }
     auto& owners = staged[key];
@@ -341,7 +372,7 @@ bool decode_group(Decoder& in,
         return false;
       }
       Folded<T> folded;
-      if (!decode_folded(in, limits, limits.max_history_per_key, folded, decode_value)) {
+      if (!decode_folded(in, limits.max_history_per_key, folded, decode_value, version)) {
         return false;
       }
       owners.emplace(owner, std::move(folded));
@@ -360,9 +391,6 @@ ObjectIncarnation object_incarnation_of(const RegistryState& state, const Object
     return current;
   }
   for (const auto& entry : found->second) {
-    if (session_is_fenced(state, entry.first)) {
-      continue;
-    }
     if (entry.second.value.target > current) {
       current = entry.second.value.target;
     }
@@ -386,8 +414,10 @@ std::uint32_t endpoint_port_count(const RegistryState& state, const EndpointId& 
   return count;
 }
 
-void encode_state(Encoder& out, const RegistryState& state, const Limits& limits) {
-  out.u32(kStoreFormatVersion);
+namespace {
+
+void encode_state_image(Encoder& out, const RegistryState& state, const Limits& limits, std::uint32_t version) {
+  out.u32(version);
   out.id128(state.id.value());
   out.i64(state.opened_at.unix_nanos);
 
@@ -410,7 +440,8 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       [&](Encoder& encoder, const ObjectRegistrationValue& value) {
         encode_object_registration(encoder, value, limits);
       },
-      limits);
+      limits,
+      version);
   encode_group(
       out,
       state.endpoint_registrations,
@@ -418,13 +449,15 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       [&](Encoder& encoder, const EndpointRegistrationValue& value) {
         encode_endpoint_registration(encoder, value, limits);
       },
-      limits);
+      limits,
+      version);
   encode_group(
       out,
       state.subject_records,
       [](Encoder& encoder, const ObjectSideRef& key) { encode_object_side(encoder, key); },
       [](Encoder& encoder, const SubjectValue& value) { encode_subject_value(encoder, value); },
-      limits);
+      limits,
+      version);
   // Port records are keyed by (source incarnation, slot) inside the port, so
   // they are written by a dedicated pass rather than the generic group helper.
   out.u32(static_cast<std::uint32_t>(state.port_records.size()));
@@ -435,7 +468,11 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       encode_owner(out, slot_entry.first.owner);
       out.u32(slot_entry.first.slot.value);
       encode_folded(
-          out, slot_entry.second, [](Encoder& encoder, const PortValue& value) { encode_port_value(encoder, value); }, limits);
+          out,
+          slot_entry.second,
+          [](Encoder& encoder, const PortValue& value) { encode_port_value(encoder, value); },
+          limits,
+          version);
     }
   }
   encode_group(
@@ -443,7 +480,8 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       state.lifecycle_records,
       [](Encoder& encoder, const ObjectId& key) { encode_object_id(encoder, key); },
       [&](Encoder& encoder, const LifecycleValue& value) { encode_lifecycle_value(encoder, value, limits); },
-      limits);
+      limits,
+      version);
   encode_group(
       out,
       state.reincarnation_records,
@@ -451,7 +489,8 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       [&](Encoder& encoder, const ReincarnationValue& value) {
         encode_reincarnation_value(encoder, value, limits);
       },
-      limits);
+      limits,
+      version);
   encode_group(
       out,
       state.object_capability_records,
@@ -459,7 +498,8 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       [&](Encoder& encoder, const ObjectCapabilityValue& value) {
         encode_object_capability(encoder, value, limits);
       },
-      limits);
+      limits,
+      version);
   encode_group(
       out,
       state.port_capability_records,
@@ -467,12 +507,24 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
       [&](Encoder& encoder, const PortCapabilityValue& value) {
         encode_port_capability_value(encoder, value, limits);
       },
-      limits);
+      limits,
+      version);
+}
+
+} // namespace
+
+void encode_state(Encoder& out, const RegistryState& state, const Limits& limits) {
+  const bool fresh = out.ok() && out.size() == 0;
+  encode_state_image(out, state, limits, kStateImageVersion);
+  if (fresh && !out.ok()) {
+    out.clear();
+    encode_state_image(out, state, limits, kStateImageWithoutHistoryValues);
+  }
 }
 
 bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
-  std::uint32_t format = 0;
-  if (!in.u32(format) || format != kStoreFormatVersion) {
+  std::uint32_t version = 0;
+  if (!in.u32(version) || version < kStateImageWithoutHistoryValues || version > kStateImageVersion) {
     return false;
   }
   RegistryState staged;
@@ -494,7 +546,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   }
 
   std::uint32_t session_count = 0;
-  if (!in.u32(session_count) || session_count > limits.max_sources * 64u) {
+  if (!in.u32(session_count) || session_count > in.remaining()) {
     return false;
   }
   for (std::uint32_t index = 0; index < session_count; ++index) {
@@ -509,36 +561,34 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   if (!decode_group<ObjectId, ObjectRegistrationValue>(
           in,
           limits,
-          limits.max_objects,
-          limits.max_sources,
+          version,
           staged.object_registrations,
           [&](ObjectId& key) { return in.id128(key); },
-          [&](ObjectRegistrationValue& value) { return decode_object_registration(in, limits, value); })) {
+          [&](ObjectRegistrationValue& value) { return decode_object_registration(in, limits, value); }) ||
+      staged.object_registrations.size() > limits.max_objects) {
     return false;
   }
   if (!decode_group<EndpointId, EndpointRegistrationValue>(
           in,
           limits,
-          limits.max_endpoints,
-          limits.max_sources,
+          version,
           staged.endpoint_registrations,
           [&](EndpointId& key) { return in.id128(key); },
-          [&](EndpointRegistrationValue& value) { return decode_endpoint_registration(in, limits, value); })) {
+          [&](EndpointRegistrationValue& value) { return decode_endpoint_registration(in, limits, value); }) ||
+      staged.endpoint_registrations.size() > limits.max_endpoints) {
     return false;
   }
   if (!decode_group<ObjectSideRef, SubjectValue>(
           in,
           limits,
-          limits.max_objects * limits.max_sides_per_object,
-          limits.max_sources,
+          version,
           staged.subject_records,
           [&](ObjectSideRef& key) { return decode_object_side(in, key); },
           [&](SubjectValue& value) { return decode_subject_value(in, value); })) {
     return false;
   }
   std::uint32_t port_record_count = 0;
-  if (!in.u32(port_record_count) ||
-      port_record_count > limits.max_endpoints * limits.max_ports_per_endpoint) {
+  if (!in.u32(port_record_count) || port_record_count > in.remaining()) {
     return false;
   }
   for (std::uint32_t port_index = 0; port_index < port_record_count; ++port_index) {
@@ -547,7 +597,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
       return false;
     }
     std::uint32_t slot_count = 0;
-    if (!in.u32(slot_count) || slot_count > limits.max_sources * limits.max_port_simultaneous_attachments) {
+    if (!in.u32(slot_count) || slot_count > in.remaining()) {
       return false;
     }
     auto& slots = staged.port_records[port];
@@ -558,9 +608,12 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
         return false;
       }
       Folded<PortValue> folded;
-      if (!decode_folded(in, limits, limits.max_history_per_key, folded, [&](PortValue& value) {
-            return decode_port_value(in, value);
-          })) {
+      if (!decode_folded(
+              in,
+              limits.max_history_per_key,
+              folded,
+              [&](PortValue& value) { return decode_port_value(in, value); },
+              version)) {
         return false;
       }
       slots.emplace(key, std::move(folded));
@@ -569,8 +622,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   if (!decode_group<ObjectId, LifecycleValue>(
           in,
           limits,
-          limits.max_objects,
-          limits.max_sources,
+          version,
           staged.lifecycle_records,
           [&](ObjectId& key) { return in.id128(key); },
           [&](LifecycleValue& value) { return decode_lifecycle_value(in, limits, value); })) {
@@ -579,8 +631,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   if (!decode_group<ObjectId, ReincarnationValue>(
           in,
           limits,
-          limits.max_objects,
-          limits.max_sources,
+          version,
           staged.reincarnation_records,
           [&](ObjectId& key) { return in.id128(key); },
           [&](ReincarnationValue& value) { return decode_reincarnation_value(in, limits, value); })) {
@@ -589,8 +640,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   if (!decode_group<ObjectId, ObjectCapabilityValue>(
           in,
           limits,
-          limits.max_objects,
-          limits.max_sources,
+          version,
           staged.object_capability_records,
           [&](ObjectId& key) { return in.id128(key); },
           [&](ObjectCapabilityValue& value) { return decode_object_capability(in, limits, value); })) {
@@ -599,8 +649,7 @@ bool decode_state(Decoder& in, const Limits& limits, RegistryState& out) {
   if (!decode_group<PortRef, PortCapabilityValue>(
           in,
           limits,
-          limits.max_endpoints * limits.max_ports_per_endpoint,
-          limits.max_sources,
+          version,
           staged.port_capability_records,
           [&](PortRef& key) { return decode_port_ref(in, key); },
           [&](PortCapabilityValue& value) { return decode_port_capability_value(in, limits, value); })) {
@@ -654,8 +703,18 @@ void image_attestation(Encoder& out, const Attestation& value) {
   out.u32(value.authority.rank);
 }
 
+/// Hands what has been encoded so far to the hash and starts a new piece. A
+/// failed encoder is left alone, so the failure stays visible to the caller.
+void drain_image(Encoder& out, Sha256& hash) {
+  if (out.ok()) {
+    hash.update(out.view());
+    out.clear();
+  }
+}
+
 template <class PrimaryKey, class T, class EncodePrimary, class EncodeValue>
 void image_group(Encoder& out,
+                 Sha256& hash,
                  const std::map<PrimaryKey, std::map<SourceIncarnationKey, Folded<T>>>& groups,
                  EncodePrimary encode_primary,
                  EncodeValue encode_value,
@@ -668,16 +727,19 @@ void image_group(Encoder& out,
       image_attestation(out, folded.second.meta);
       encode_value(out, folded.second.value);
     }
+    drain_image(out, hash);
   }
   (void)limits;
 }
 
 } // namespace
 
-void encode_provenance_image(Encoder& out, const RegistryState& state, const Limits& limits) {
+bool hash_provenance_image(Sha256& hash, const RegistryState& state, const Limits& limits) {
+  Encoder out;
   out.u32(kStoreFormatVersion);
   image_group(
       out,
+      hash,
       state.object_registrations,
       [](Encoder& encoder, const ObjectId& key) { encoder.id128(key.value()); },
       [&](Encoder& encoder, const ObjectRegistrationValue& value) {
@@ -686,6 +748,7 @@ void encode_provenance_image(Encoder& out, const RegistryState& state, const Lim
       limits);
   image_group(
       out,
+      hash,
       state.endpoint_registrations,
       [](Encoder& encoder, const EndpointId& key) { encoder.id128(key.value()); },
       [&](Encoder& encoder, const EndpointRegistrationValue& value) {
@@ -694,6 +757,7 @@ void encode_provenance_image(Encoder& out, const RegistryState& state, const Lim
       limits);
   image_group(
       out,
+      hash,
       state.subject_records,
       [](Encoder& encoder, const ObjectSideRef& key) {
         encoder.id128(key.object.value());
@@ -711,15 +775,18 @@ void encode_provenance_image(Encoder& out, const RegistryState& state, const Lim
       out.u32(folded.first.slot.value);
       encode_port_value(out, folded.second.value);
     }
+    drain_image(out, hash);
   }
   image_group(
       out,
+      hash,
       state.lifecycle_records,
       [](Encoder& encoder, const ObjectId& key) { encoder.id128(key.value()); },
       [&](Encoder& encoder, const LifecycleValue& value) { encode_lifecycle_value(encoder, value, limits); },
       limits);
   image_group(
       out,
+      hash,
       state.reincarnation_records,
       [](Encoder& encoder, const ObjectId& key) { encoder.id128(key.value()); },
       [&](Encoder& encoder, const ReincarnationValue& value) {
@@ -728,6 +795,7 @@ void encode_provenance_image(Encoder& out, const RegistryState& state, const Lim
       limits);
   image_group(
       out,
+      hash,
       state.object_capability_records,
       [](Encoder& encoder, const ObjectId& key) { encoder.id128(key.value()); },
       [&](Encoder& encoder, const ObjectCapabilityValue& value) {
@@ -736,12 +804,15 @@ void encode_provenance_image(Encoder& out, const RegistryState& state, const Lim
       limits);
   image_group(
       out,
+      hash,
       state.port_capability_records,
       [](Encoder& encoder, const PortRef& key) { encode_port_ref_public(encoder, key); },
       [&](Encoder& encoder, const PortCapabilityValue& value) {
         encode_port_capability_value(encoder, value, limits);
       },
       limits);
+  drain_image(out, hash);
+  return out.ok();
 }
 
 } // namespace cable_registry::detail

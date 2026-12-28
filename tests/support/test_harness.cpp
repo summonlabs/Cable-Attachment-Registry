@@ -103,6 +103,9 @@ int run_all(int argc, char** argv) {
     if (!filter.empty() && name.find(filter) == std::string::npos) {
       continue;
     }
+    if (!option("case").empty() && item.name != option("case")) {
+      continue;
+    }
     ++executed;
     const auto start = std::chrono::steady_clock::now();
     try {

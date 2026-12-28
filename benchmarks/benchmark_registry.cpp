@@ -13,11 +13,13 @@
 // Run it with no arguments for the default sizes.
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "cable_registry/cable_attachment_registry.hpp"
@@ -115,7 +117,13 @@ std::vector<Evidence> build_records(const Workload& workload) {
 int main(int argc, char** argv) {
   Workload workload;
   if (argc > 1) {
-    workload.objects = static_cast<std::uint64_t>(std::strtoull(argv[1], nullptr, 10));
+    const char* end = argv[1] + std::strlen(argv[1]);
+    const std::from_chars_result read = std::from_chars(argv[1], end, workload.objects);
+    if (argc > 2 || read.ec != std::errc() || read.ptr != end || workload.objects == 0 ||
+        workload.objects > Limits{}.max_objects) {
+      std::fprintf(stderr, "usage: cable-registry-benchmarks [objects, 1 to %u]\n", Limits{}.max_objects);
+      return 2;
+    }
   }
 
   std::printf("Cable Attachment Registry %s — synthetic single-process workload\n", version_string().c_str());
@@ -154,6 +162,11 @@ int main(int argc, char** argv) {
         ++accepted;
       }
     }
+    if (accepted != records.size()) {
+      std::fprintf(stderr, "the registry accepted %llu of %llu records\n", static_cast<unsigned long long>(accepted),
+                   static_cast<unsigned long long>(records.size()));
+      return 1;
+    }
     Report report;
     report.name = "ingest accepted and applied (in memory)";
     report.seconds = seconds_since(start);
@@ -174,6 +187,10 @@ int main(int argc, char** argv) {
       if (view.has_value()) {
         ++answered;
       }
+    }
+    if (answered != workload.objects) {
+      std::fprintf(stderr, "a port query failed\n");
+      return 1;
     }
     query.units = answered;
     query.seconds = seconds_since(query_start);
@@ -226,6 +243,11 @@ int main(int argc, char** argv) {
         ++accepted;
       }
     }
+    if (accepted != records.size()) {
+      std::fprintf(stderr, "the registry accepted %llu of %llu records\n", static_cast<unsigned long long>(accepted),
+                   static_cast<unsigned long long>(records.size()));
+      return 1;
+    }
     Report report;
     report.name = "ingest accepted and flushed to stable storage";
     report.seconds = seconds_since(start);
@@ -234,7 +256,9 @@ int main(int argc, char** argv) {
     report.print();
 
     const auto compact_start = Clock::now();
-    if (!registry.Compact().has_value()) {
+    const Outcome<void> compacted = registry.Compact();
+    if (!compacted.has_value()) {
+      std::fprintf(stderr, "the log was not compacted: %s\n", compacted.error().describe().c_str());
       return 1;
     }
     Report compaction;

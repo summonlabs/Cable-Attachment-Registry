@@ -227,8 +227,8 @@ CR_TEST_CASE(concurrency, racing_publishers_never_produce_an_invalid_port_state)
   std::vector<std::thread> threads;
   for (std::uint32_t index = 0; index < 8; ++index) {
     threads.emplace_back([&registry, &sources, &objects, index] {
-      for (int round = 0; round < 40; ++round) {
-        const std::uint32_t port = static_cast<std::uint32_t>((index + round) % 8);
+      for (std::uint32_t round = 0; round < 40; ++round) {
+        const std::uint32_t port = (index + round) % 8;
         const Outcome<IngestResult> result =
             registry->Ingest(sources[index].make(attach(objects[index], 0, kSwitch, port)));
         if (!result.has_value()) {

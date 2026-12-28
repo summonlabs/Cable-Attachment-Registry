@@ -294,6 +294,20 @@ void ChildProcess::kill() {
 #endif
 }
 
+namespace {
+
+#if defined(_WIN32)
+using Descriptor = SOCKET;
+using TransferLength = int;
+constexpr Descriptor kNoDescriptor = INVALID_SOCKET;
+#else
+using Descriptor = int;
+using TransferLength = std::size_t;
+constexpr Descriptor kNoDescriptor = -1;
+#endif
+
+} // namespace
+
 bool raw_exchange(std::uint16_t port, const std::vector<std::byte>& data, std::vector<std::byte>& reply) {
   reply.clear();
 #if defined(_WIN32)
@@ -302,8 +316,8 @@ bool raw_exchange(std::uint16_t port, const std::vector<std::byte>& data, std::v
     return false;
   }
 #endif
-  const int descriptor = static_cast<int>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-  if (descriptor < 0) {
+  const Descriptor descriptor = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (descriptor == kNoDescriptor) {
     return false;
   }
   sockaddr_in address = {};
@@ -320,10 +334,10 @@ bool raw_exchange(std::uint16_t port, const std::vector<std::byte>& data, std::v
   }
   std::size_t sent = 0;
   while (sent < data.size()) {
-    const int written = ::send(descriptor,
-                               reinterpret_cast<const char*>(data.data() + sent),
-                               static_cast<int>(data.size() - sent),
-                               0);
+    const auto written = ::send(descriptor,
+                                reinterpret_cast<const char*>(data.data() + sent),
+                                static_cast<TransferLength>(data.size() - sent),
+                                0);
     if (written <= 0) {
       break;
     }
@@ -336,11 +350,11 @@ bool raw_exchange(std::uint16_t port, const std::vector<std::byte>& data, std::v
 #endif
   char buffer[512] = {};
   while (true) {
-    const int got = ::recv(descriptor, buffer, sizeof(buffer), 0);
+    const auto got = ::recv(descriptor, buffer, sizeof(buffer), 0);
     if (got <= 0) {
       break;
     }
-    for (int index = 0; index < got; ++index) {
+    for (std::size_t index = 0; index < static_cast<std::size_t>(got); ++index) {
       reply.push_back(static_cast<std::byte>(static_cast<unsigned char>(buffer[index])));
     }
   }
@@ -359,8 +373,8 @@ std::uint16_t free_port() {
     return 0;
   }
 #endif
-  const int descriptor = static_cast<int>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-  if (descriptor < 0) {
+  const Descriptor descriptor = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (descriptor == kNoDescriptor) {
     return 0;
   }
   sockaddr_in address = {};

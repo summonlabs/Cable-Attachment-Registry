@@ -22,15 +22,22 @@
 namespace cable_registry::detail {
 namespace {
 
+/// The path as UTF-8. The narrow form of a path throws for a name that the active
+/// code page of Windows cannot represent.
+std::string display(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
 Error io_error(const char* operation, const std::filesystem::path& path) {
 #if defined(_WIN32)
   const DWORD code = ::GetLastError();
   return Error(ErrorCode::IoFailure,
-               std::string(operation) + " failed for " + path.string() + " (windows error " +
+               std::string(operation) + " failed for " + display(path) + " (windows error " +
                    std::to_string(static_cast<unsigned long>(code)) + ")");
 #else
   return Error(ErrorCode::IoFailure,
-               std::string(operation) + " failed for " + path.string() + ": " + std::strerror(errno));
+               std::string(operation) + " failed for " + display(path) + ": " + std::strerror(errno));
 #endif
 }
 
@@ -66,7 +73,7 @@ Outcome<FileHandle> FileHandle::Open(const std::filesystem::path& path, bool rea
     return make_error<FileHandle>(ErrorCode::InvalidArgument, "a file must be opened for reading, writing or both");
   }
   if (!create && !file_exists(path)) {
-    return make_error<FileHandle>(ErrorCode::NotFound, "file does not exist: " + path.string());
+    return make_error<FileHandle>(ErrorCode::NotFound, "file does not exist: " + display(path));
   }
 
   FileHandle handle;
@@ -84,15 +91,27 @@ Outcome<FileHandle> FileHandle::Open(const std::filesystem::path& path, bool rea
   // atomically replace its own log during compaction: without it the rename
   // fails with a sharing violation because this handle still has the file
   // open. Writes stay exclusive to this handle.
-  HANDLE raw = ::CreateFileW(path.wstring().c_str(),
-                             access,
-                             FILE_SHARE_READ | FILE_SHARE_DELETE,
-                             nullptr,
-                             disposition,
-                             FILE_ATTRIBUTE_NORMAL,
-                             nullptr);
-  if (raw == INVALID_HANDLE_VALUE) {
-    return make_error<FileHandle>(io_error("CreateFile", path));
+  HANDLE raw = INVALID_HANDLE_VALUE;
+  for (int attempt = 0;; ++attempt) {
+    raw = ::CreateFileW(path.c_str(),
+                        access,
+                        FILE_SHARE_READ | FILE_SHARE_DELETE,
+                        nullptr,
+                        disposition,
+                        FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+    if (raw != INVALID_HANDLE_VALUE) {
+      break;
+    }
+    // Only the log of this process is opened without create, after a rewrite
+    // that failed. A scanner that holds it for a moment must not cost the
+    // registry its store, so the open is retried for a bounded time (about 2 s).
+    const DWORD error = ::GetLastError();
+    if (create || error != ERROR_SHARING_VIOLATION || attempt >= 100) {
+      ::SetLastError(error);
+      return make_error<FileHandle>(io_error("CreateFile", path));
+    }
+    ::Sleep(20);
   }
   handle.handle_ = raw;
 #else
@@ -107,7 +126,7 @@ Outcome<FileHandle> FileHandle::Open(const std::filesystem::path& path, bool rea
   if (create) {
     flags |= O_CREAT;
   }
-  const int descriptor = ::open(path.string().c_str(), flags, 0644);
+  const int descriptor = ::open(path.c_str(), flags, 0644);
   if (descriptor < 0) {
     return make_error<FileHandle>(io_error("open", path));
   }
@@ -185,6 +204,9 @@ Outcome<void> FileHandle::ReadAt(std::uint64_t offset, std::span<std::byte> buff
         (buffer.size() - bytes_read) > 0x10000000ull ? 0x10000000ull : (buffer.size() - bytes_read));
     DWORD transferred = 0;
     if (::ReadFile(static_cast<HANDLE>(handle_), buffer.data() + bytes_read, chunk, &transferred, &overlapped) == 0) {
+      if (::GetLastError() == ERROR_HANDLE_EOF) {
+        break; // A positioned read at the end of the file fails instead of reading nothing.
+      }
       return make_error(io_error("ReadFile", {}));
     }
     if (transferred == 0) {
@@ -270,6 +292,29 @@ Outcome<std::uint64_t> FileHandle::Size() const {
 #endif
 }
 
+Outcome<void> sync_parent_directory(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  (void)path;
+#else
+  std::filesystem::path parent = path.parent_path();
+  if (parent.empty()) {
+    parent = ".";
+  }
+  const int descriptor = ::open(parent.c_str(), O_RDONLY);
+  if (descriptor < 0) {
+    return make_error(io_error("open", parent));
+  }
+  const int synced = ::fsync(descriptor);
+  const int reason = errno;
+  ::close(descriptor);
+  if (synced != 0) {
+    errno = reason;
+    return make_error(io_error("fsync", parent));
+  }
+#endif
+  return Outcome<void>();
+}
+
 Outcome<void> atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
 #if defined(_WIN32)
   // While a reader has the target open (an inspection, a backup, an antivirus
@@ -277,13 +322,13 @@ Outcome<void> atomic_replace(const std::filesystem::path& from, const std::files
   // is retried for a bounded time (about 2 s). A directory in the way is not
   // transient and fails at once.
   for (int attempt = 0;; ++attempt) {
-    if (::MoveFileExW(from.wstring().c_str(),
-                      to.wstring().c_str(),
+    if (::MoveFileExW(from.c_str(),
+                      to.c_str(),
                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
       break;
     }
     const DWORD error = ::GetLastError();
-    const DWORD attributes = ::GetFileAttributesW(to.wstring().c_str());
+    const DWORD attributes = ::GetFileAttributesW(to.c_str());
     const bool directory =
         attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     const bool transient = (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
@@ -296,7 +341,7 @@ Outcome<void> atomic_replace(const std::filesystem::path& from, const std::files
     ::Sleep(20);
   }
 #else
-  if (::rename(from.string().c_str(), to.string().c_str()) != 0) {
+  if (::rename(from.c_str(), to.c_str()) != 0) {
     return make_error(io_error("rename", to));
   }
 #endif
@@ -307,7 +352,7 @@ Outcome<void> remove_file(const std::filesystem::path& path) {
   std::error_code code;
   std::filesystem::remove(path, code);
   if (code && code != std::errc::no_such_file_or_directory) {
-    return make_error(ErrorCode::IoFailure, "remove failed for " + path.string() + ": " + code.message());
+    return make_error(ErrorCode::IoFailure, "remove failed for " + display(path) + ": " + code.message());
   }
   return Outcome<void>();
 }
@@ -319,9 +364,10 @@ Outcome<void> create_parent_directories(const std::filesystem::path& path) {
   }
   std::error_code code;
   std::filesystem::create_directories(parent, code);
-  if (code && !std::filesystem::is_directory(parent)) {
+  std::error_code probe;
+  if (code && !std::filesystem::is_directory(parent, probe)) {
     return make_error(ErrorCode::IoFailure,
-                      "could not create " + parent.string() + ": " + code.message());
+                      "could not create " + display(parent) + ": " + code.message());
   }
   return Outcome<void>();
 }

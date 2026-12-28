@@ -27,8 +27,8 @@ to natural completion.
 | Release | `cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release` then `cmake --build build-release` | Warning-clean, no errors |
 | AddressSanitizer | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCABLE_ATTACHMENT_REGISTRY_SANITIZERS=ON` | Warning-clean, links against the MSVC ASan runtime, no reports |
 
-The library, the two tools, the three examples, the benchmark and all eleven
-test executables build in each configuration.
+The library, the two tools, the three examples, the benchmark and all ten test
+executables build in each configuration. The eleventh suite is a CMake script.
 
 ## Test results
 
@@ -110,9 +110,10 @@ accepted (and, in the durable row, flushed to stable storage) before returning,
 port answers fully derived and returned, and canonical snapshots actually built
 and hashed. It measures no submission latency and no queue depth.
 
-Workload: 4000 objects, 16 endpoints, 64 ports per endpoint, 8016 evidence
-records (2016 registrations and 4000 attachments), single process, synthetic
-data. Numbers are from one run on the host above; they are not a hardware claim.
+Workload (`cable-registry-benchmarks 4000`): 4000 objects, 16 endpoints, 64 ports
+per endpoint, 8016 evidence records (4016 registrations and 4000 attachments),
+single process, synthetic data. Numbers are from one run on the host above; they
+are not a hardware claim.
 
 | Measurement | Debug | Release |
 | --- | --- | --- |
@@ -149,7 +150,7 @@ fixed before the release commit.
 
 Performed from the committed state, in a clone made outside this working tree:
 
-@=@=@=@
+```
 git clone <repository> %TEMP%\car-fresh-clone
 cd %TEMP%\car-fresh-clone
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -159,15 +160,15 @@ cmake --install build --prefix install
 cmake -S tests/package_consumer -B consumer-build "-DCMAKE_PREFIX_PATH=<clone>/install" -DCMAKE_BUILD_TYPE=Release
 cmake --build consumer-build --config Release
 consumer-build/Release/consumer.exe
-@=@=@=@
+```
 
-Result: the clone checked out commit @7695abf@, configured and built Release
+Result: the clone checked out commit `7695abf`, configured and built Release
 warning-clean, ran all 11 suites to natural completion with 100% passed, installed
 the package, and built and ran the independent consumer, which printed the same
 graph digest as the in-tree run. The primary runtime artifact was then exercised
-from the clone: @cable-registry-daemon@ was started over a store outside the
-clone, @cable-registry-cli@ published an evidence script to it over loopback,
-and separate client processes read back @Attached@ with @Validated@ claims, the
+from the clone: `cable-registry-daemon` was started over a store outside the
+clone, `cable-registry-cli` published an evidence script to it over loopback,
+and separate client processes read back `Attached` with `Validated` claims, the
 graph digest, and a canonical snapshot export of 653 bytes.
 
 ## Genuine limitations

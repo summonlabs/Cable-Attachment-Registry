@@ -48,6 +48,10 @@ class FileHandle {
   void* handle_ = nullptr;
 };
 
+/// Makes the name of a created or renamed file durable. Nothing to do on
+/// Windows, where the rename itself is written through.
+Outcome<void> sync_parent_directory(const std::filesystem::path& path);
+
 /// Renames @p from over @p to, replacing it. The replacement is atomic with
 /// respect to a crash: a reader sees either the old or the new file.
 Outcome<void> atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to);

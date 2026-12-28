@@ -10,23 +10,29 @@
 
 #include "cable_registry/serialization.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace cable_registry {
 namespace {
 
 template <class T, class DecodeFn>
-bool decode_vector(Decoder& in, std::uint32_t max_count, std::vector<T>& out, DecodeFn decode_element) {
+bool decode_vector(Decoder& in, std::uint64_t max_count, std::vector<T>& out, DecodeFn decode_element) {
   std::uint32_t count = 0;
   if (!in.u32(count)) {
     return false;
   }
-  if (count > max_count) {
+  // Every element takes at least one byte, so a count above the bytes that are
+  // left is refused like one above the limit.
+  if (count > max_count || count > in.remaining()) {
     return false;
   }
   std::vector<T> staged;
-  staged.reserve(count);
+  // Never more memory up front than the input itself takes: a declared count is
+  // only a claim until its elements have been read.
+  staged.reserve(std::min<std::size_t>(count, (in.remaining() / sizeof(T)) + 1));
   for (std::uint32_t index = 0; index < count; ++index) {
     T element{};
     if (!decode_element(element)) {
@@ -36,6 +42,30 @@ bool decode_vector(Decoder& in, std::uint32_t max_count, std::vector<T>& out, De
   }
   out = std::move(staged);
   return true;
+}
+
+/// Claims one list of an answer may cite. A port is bounded by its claim
+/// records; an object side or a lifecycle is claimed at most once per source.
+std::uint64_t max_cited_claims(const Limits& limits) {
+  return std::max(limits.max_claim_records_per_port, limits.max_sources);
+}
+
+/// Conflict notes one answer may carry: up to four for each claim (connector,
+/// media, double booking, empty against occupied) and four about the port or
+/// the object itself.
+std::uint64_t max_conflict_notes(const Limits& limits) {
+  return (4 * max_cited_claims(limits)) + 4;
+}
+
+/// Writes an explanation the registry worded itself. It is cut to the string
+/// limit, on a UTF-8 boundary: a long sentence must not cost the reader the
+/// answer it explains.
+void encode_explanation(Encoder& out, std::string_view text, const Limits& limits) {
+  std::size_t length = std::min<std::size_t>(text.size(), limits.max_string_bytes);
+  while (length > 0 && length < text.size() && (static_cast<unsigned char>(text[length]) & 0xC0u) == 0x80u) {
+    --length;
+  }
+  out.string(text.substr(0, length), limits.max_string_bytes);
 }
 
 void encode_authority(Encoder& out, const Authority& value) {
@@ -125,7 +155,7 @@ void encode_recovery_report(Encoder& out, const RecoveryReport& value, const Lim
   out.u64(value.bytes_discarded);
   out.u8(static_cast<std::uint8_t>(value.issue));
   out.u64(value.issue_offset);
-  out.string(value.detail, limits.max_string_bytes);
+  encode_explanation(out, value.detail, limits);
 }
 
 bool decode_recovery_report(Decoder& in, const Limits& limits, RecoveryReport& out) {
@@ -592,7 +622,7 @@ void encode_conflict_note(Encoder& out, const ConflictNote& value, const Limits&
   out.u8(static_cast<std::uint8_t>(value.reason));
   encode_object_side_ref(out, value.subject);
   encode_port_ref(out, value.port);
-  out.string(value.detail, limits.max_string_bytes);
+  encode_explanation(out, value.detail, limits);
   out.u32(static_cast<std::uint32_t>(value.claims.size()));
   for (const ClaimProvenance& claim : value.claims) {
     encode_claim_provenance(out, claim);
@@ -610,7 +640,7 @@ bool decode_conflict_note(Decoder& in, const Limits& limits, ConflictNote& out) 
     return false;
   }
   staged.reason = static_cast<ConflictReason>(reason);
-  if (!decode_vector<ClaimProvenance>(in, limits.max_claim_records_per_port, staged.claims,
+  if (!decode_vector<ClaimProvenance>(in, max_cited_claims(limits), staged.claims,
                                       [&](ClaimProvenance& element) { return decode_claim_provenance(in, element); })) {
     return false;
   }
@@ -653,12 +683,12 @@ bool decode_attachment_edge(Decoder& in, const Limits& limits, AttachmentEdge& o
     return false;
   }
   staged.validation = static_cast<ValidationState>(validation);
-  if (!decode_vector<ClaimProvenance>(in, limits.max_claim_records_per_port, staged.claims,
+  if (!decode_vector<ClaimProvenance>(in, max_cited_claims(limits), staged.claims,
                                       [&](ClaimProvenance& element) { return decode_claim_provenance(in, element); })) {
     return false;
   }
   if (!decode_vector<ClaimProvenance>(
-          in, limits.max_history_per_key * limits.max_claim_records_per_port, staged.overridden,
+          in, std::uint64_t{limits.max_history_per_key} * limits.max_claim_records_per_port, staged.overridden,
           [&](ClaimProvenance& element) { return decode_claim_provenance(in, element); })) {
     return false;
   }
@@ -708,7 +738,7 @@ bool decode_port_view(Decoder& in, const Limits& limits, PortView& out) {
           [&](AttachmentEdge& element) { return decode_attachment_edge(in, limits, element); })) {
     return false;
   }
-  if (!decode_vector<ConflictNote>(in, limits.max_claim_records_per_port, staged.conflicts,
+  if (!decode_vector<ConflictNote>(in, max_conflict_notes(limits), staged.conflicts,
                                    [&](ConflictNote& element) { return decode_conflict_note(in, limits, element); })) {
     return false;
   }
@@ -738,7 +768,7 @@ void encode_lifecycle_event(Encoder& out, const LifecycleEvent& value, const Lim
   encode_port_ref(out, value.port);
   encode_port_ref(out, value.from_port);
   out.boolean(value.has_from_port);
-  out.string(value.detail, limits.max_string_bytes);
+  encode_explanation(out, value.detail, limits);
 }
 
 bool decode_lifecycle_event(Decoder& in, const Limits& limits, LifecycleEvent& out) {
@@ -832,12 +862,12 @@ bool decode_object_view(Decoder& in, const Limits& limits, ObjectView& out) {
         side.state = static_cast<PortAttachmentState>(side_state);
         side.validation = static_cast<ValidationState>(side_validation);
         if (!decode_vector<AttachmentEdge>(
-                in, limits.max_claim_records_per_port, side.edges,
+                in, max_cited_claims(limits), side.edges,
                 [&](AttachmentEdge& element) { return decode_attachment_edge(in, limits, element); })) {
           return false;
         }
         return decode_vector<ConflictNote>(
-            in, limits.max_claim_records_per_port, side.conflicts,
+            in, max_conflict_notes(limits), side.conflicts,
             [&](ConflictNote& element) { return decode_conflict_note(in, limits, element); });
       })) {
     return false;
@@ -850,7 +880,7 @@ bool decode_object_view(Decoder& in, const Limits& limits, ObjectView& out) {
   if (!in.u32(staged.history_dropped)) {
     return false;
   }
-  if (!decode_vector<ConflictNote>(in, limits.max_claim_records_per_port, staged.conflicts,
+  if (!decode_vector<ConflictNote>(in, max_conflict_notes(limits), staged.conflicts,
                                    [&](ConflictNote& element) { return decode_conflict_note(in, limits, element); })) {
     return false;
   }
@@ -930,7 +960,7 @@ void encode_ingest_result(Encoder& out, const IngestResult& value, const Limits&
   out.u16(static_cast<std::uint16_t>(value.kind));
   out.u64(value.high_water.value);
   out.i64(value.received_at.unix_nanos);
-  out.string(value.detail, limits.max_string_bytes);
+  encode_explanation(out, value.detail, limits);
 }
 
 bool decode_ingest_result(Decoder& in, const Limits& limits, IngestResult& out) {
@@ -1023,7 +1053,7 @@ void encode_inspection_view(Encoder& out, const InspectionView& value, const Lim
     out.id128(pending.source.value());
     out.u64(pending.incarnation.value);
     out.u64(pending.generation.value);
-    out.string(pending.detail, limits.max_string_bytes);
+    encode_explanation(out, pending.detail, limits);
   }
   out.u32(static_cast<std::uint32_t>(value.refusals.size()));
   for (const RefusalView& refusal : value.refusals) {
@@ -1033,14 +1063,14 @@ void encode_inspection_view(Encoder& out, const InspectionView& value, const Lim
     out.u64(refusal.incarnation.value);
     out.u64(refusal.generation.value);
     out.u8(static_cast<std::uint8_t>(refusal.disposition));
-    out.string(refusal.detail, limits.max_string_bytes);
+    encode_explanation(out, refusal.detail, limits);
   }
   encode_summary(out, value.summary);
 }
 
 bool decode_inspection_view(Decoder& in, const Limits& limits, InspectionView& out) {
   InspectionView staged;
-  if (!decode_vector<FencedSessionView>(in, limits.max_sources * 64u, staged.fenced_sessions,
+  if (!decode_vector<FencedSessionView>(in, limits.max_snapshot_entries, staged.fenced_sessions,
                                         [&](FencedSessionView& element) {
                                           return in.id128(element.source) &&
                                                  in.u64(element.incarnation.value) &&
@@ -1048,7 +1078,7 @@ bool decode_inspection_view(Decoder& in, const Limits& limits, InspectionView& o
                                         })) {
     return false;
   }
-  if (!decode_vector<FencedObjectView>(in, limits.max_objects, staged.fenced_objects,
+  if (!decode_vector<FencedObjectView>(in, limits.max_snapshot_entries, staged.fenced_objects,
                                        [&](FencedObjectView& element) {
                                          return in.id128(element.object) &&
                                                 in.u64(element.current_incarnation.value) &&
@@ -1061,7 +1091,8 @@ bool decode_inspection_view(Decoder& in, const Limits& limits, InspectionView& o
                                [&](PortView& element) { return decode_port_view(in, limits, element); })) {
     return false;
   }
-  if (!decode_vector<PendingReferenceView>(in, limits.max_evidence_batch, staged.pending_references,
+  if (!decode_vector<PendingReferenceView>(in, std::max(limits.max_evidence_batch, limits.max_snapshot_entries),
+                                           staged.pending_references,
                                            [&](PendingReferenceView& element) {
                                              std::uint16_t kind = 0;
                                              if (!in.id128(element.evidence) || !in.u16(kind) ||
@@ -1071,7 +1102,11 @@ bool decode_inspection_view(Decoder& in, const Limits& limits, InspectionView& o
                                                  !in.string(element.detail, limits.max_string_bytes)) {
                                                return false;
                                              }
-                                             return kind >= 1 && kind <= 9;
+                                             if (kind < 1 || kind > 9) {
+                                               return false;
+                                             }
+                                             element.kind = static_cast<EvidenceKind>(kind);
+                                             return true;
                                            })) {
     return false;
   }
@@ -1090,6 +1125,8 @@ bool decode_inspection_view(Decoder& in, const Limits& limits, InspectionView& o
                                                           IngestDisposition::RefusedPersistence)) {
                                       return false;
                                     }
+                                    element.kind = static_cast<EvidenceKind>(kind);
+                                    element.disposition = static_cast<IngestDisposition>(disposition);
                                     return true;
                                   })) {
     return false;
@@ -1150,7 +1187,7 @@ void encode_open_session_result(Encoder& out, const OpenSessionResult& value, co
   out.u64(value.key.incarnation.value);
   out.u64(value.previous_incarnation.value);
   out.u64(value.fenced_claims);
-  out.string(value.detail, limits.max_string_bytes);
+  encode_explanation(out, value.detail, limits);
 }
 
 bool decode_open_session_result(Decoder& in, const Limits& limits, OpenSessionResult& out) {
@@ -1161,7 +1198,7 @@ bool decode_open_session_result(Decoder& in, const Limits& limits, OpenSessionRe
       !in.string(staged.detail, limits.max_string_bytes)) {
     return false;
   }
-  if (disposition > static_cast<std::uint8_t>(OpenSessionResult::Disposition::RefusedPersistence)) {
+  if (disposition > static_cast<std::uint8_t>(OpenSessionResult::Disposition::RefusedClosed)) {
     return false;
   }
   staged.disposition = static_cast<OpenSessionResult::Disposition>(disposition);

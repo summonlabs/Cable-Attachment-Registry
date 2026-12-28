@@ -29,7 +29,7 @@ namespace {
 constexpr const char* kTimeBase = "1700000000000000000";
 
 std::string daemon_path() {
-  const std::string& value = option("daemon");
+  const std::string value = option("daemon");
   if (value.empty()) {
     ::crtest::fail(__FILE__, __LINE__, "the --daemon option was not supplied");
   }
@@ -37,7 +37,7 @@ std::string daemon_path() {
 }
 
 std::string client_path() {
-  const std::string& value = option("cli");
+  const std::string value = option("cli");
   if (value.empty()) {
     ::crtest::fail(__FILE__, __LINE__, "the --cli option was not supplied");
   }

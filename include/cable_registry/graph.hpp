@@ -287,6 +287,8 @@ struct FencedSessionView {
   Incarnation incarnation{};
   Incarnation fenced_by{};
   std::uint64_t claims = 0;
+
+  friend bool operator==(const FencedSessionView&, const FencedSessionView&) noexcept = default;
 };
 
 /// One object whose claims were fenced by a replacement.
@@ -295,6 +297,8 @@ struct FencedObjectView {
   ObjectIncarnation current_incarnation{};
   std::uint64_t fenced_claims = 0;
   std::string physical_label;
+
+  friend bool operator==(const FencedObjectView&, const FencedObjectView&) noexcept = default;
 };
 
 /// One evidence record whose reference does not exist yet.
@@ -305,6 +309,8 @@ struct PendingReferenceView {
   Incarnation incarnation{};
   Generation generation{};
   std::string detail;
+
+  friend bool operator==(const PendingReferenceView&, const PendingReferenceView&) noexcept = default;
 };
 
 /// One refusal retained for inspection.
@@ -316,6 +322,8 @@ struct RefusalView {
   Generation generation{};
   IngestDisposition disposition = IngestDisposition::RefusedInvalid;
   std::string detail;
+
+  friend bool operator==(const RefusalView&, const RefusalView&) noexcept = default;
 };
 
 /// Everything a caller needs to answer "what is unresolved here".

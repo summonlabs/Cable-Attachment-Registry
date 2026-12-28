@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -115,6 +117,11 @@ bool validate_endpoint_descriptor(const EndpointDescriptor& descriptor, const Li
   if (descriptor.default_port_capability.max_simultaneous_attachments == 0 ||
       descriptor.default_port_capability.max_simultaneous_attachments > limits.max_port_simultaneous_attachments) {
     error = "the default port capability is outside the configured range";
+    return false;
+  }
+  if (descriptor.default_port_capability.accepted_connector > ConnectorClass::Other ||
+      descriptor.default_port_capability.accepted_media > MediaClass::Other) {
+    error = "the default port capability uses an unrecognised connector or media class";
     return false;
   }
   return true;
@@ -238,6 +245,11 @@ bool validate_evidence_shape(const Evidence& evidence, const Limits& limits, std
         error = "the port capability is outside the configured range";
         return false;
       }
+      if (payload.capability.accepted_connector > ConnectorClass::Other ||
+          payload.capability.accepted_media > MediaClass::Other) {
+        error = "the port capability uses an unrecognised connector or media class";
+        return false;
+      }
       return true;
     }
     case EvidenceKind::SetLifecycle: {
@@ -266,7 +278,7 @@ bool validate_evidence_shape(const Evidence& evidence, const Limits& limits, std
         error = "the reincarnation names a nil object";
         return false;
       }
-      if (payload.from_incarnation.value == 0 || payload.from_incarnation.value + 1 > kMaxObjectIncarnation) {
+      if (payload.from_incarnation.value == 0 || payload.from_incarnation.value >= kMaxObjectIncarnation) {
         error = "the reincarnation source incarnation is outside the supported range";
         return false;
       }
@@ -390,9 +402,9 @@ ClaimSet collect_claims(const std::map<SourceIncarnationKey, Folded<T>>& records
   bool any_lifetime = false;
   bool all_lifetime = true;
   for (const Folded<T>* record : eligible) {
-    any_lifetime = any_lifetime || record->meta.asserted_in_lifetime;
-    all_lifetime = all_lifetime && record->meta.asserted_in_lifetime;
     if (record->meta.authority == set.authority) {
+      any_lifetime = any_lifetime || record->meta.asserted_in_lifetime;
+      all_lifetime = all_lifetime && record->meta.asserted_in_lifetime;
       set.top.push_back(record->meta);
     } else {
       ++set.lower_total;
@@ -439,6 +451,12 @@ const Folded<ObjectRegistrationValue>* winning_registration(const RegistryState&
     }
   }
   return chosen;
+}
+
+/// True when the registered object has the connector position a claim names.
+bool side_exists(const RegistryState& state, const ObjectSideRef& subject) {
+  const Folded<ObjectRegistrationValue>* registration = winning_registration(state, subject.object);
+  return registration != nullptr && subject.side.value < registration->value.descriptor.sides.size();
 }
 
 const Folded<EndpointRegistrationValue>* winning_endpoint(const RegistryState& state, const EndpointId& endpoint) {
@@ -499,6 +517,85 @@ PortCapability port_capability_of(const RegistryState& state, const PortRef& por
   return PortCapability{};
 }
 
+/// The claims behind a port capability when sources at the winning authority
+/// declare different ones. Empty when they agree.
+std::vector<Attestation> port_capability_disagreement(const RegistryState& state, const PortRef& port) {
+  std::vector<Attestation> claims;
+  const auto published = state.port_capability_records.find(port);
+  if (published == state.port_capability_records.end()) {
+    return claims;
+  }
+  const PortCapability* first = nullptr;
+  bool differing = false;
+  for (const auto& entry : published->second) {
+    if (detail::session_is_fenced(state, entry.first)) {
+      continue;
+    }
+    const Attestation& meta = entry.second.meta;
+    if (first == nullptr || claims.front().authority < meta.authority) {
+      claims.clear();
+      first = &entry.second.value.capability;
+      differing = false;
+    } else if (!(meta.authority == claims.front().authority)) {
+      continue;
+    } else if (!(entry.second.value.capability == *first)) {
+      differing = true;
+    }
+    claims.push_back(meta);
+  }
+  if (!differing) {
+    claims.clear();
+  }
+  return claims;
+}
+
+/// The nominal capability of an object: the winning publication, or the
+/// registration when nothing was published.
+struct NominalCapabilityDerivation {
+  NominalCapability capability;
+  /// The claims at the winning authority when they differ, otherwise empty.
+  std::vector<Attestation> differing;
+};
+
+NominalCapabilityDerivation nominal_capability_of(const RegistryState& state, const ObjectId& object) {
+  NominalCapabilityDerivation derivation;
+  const Folded<ObjectRegistrationValue>* registration = winning_registration(state, object);
+  if (registration != nullptr) {
+    derivation.capability = registration->value.descriptor.capability;
+  }
+  const auto capability = state.object_capability_records.find(object);
+  if (capability == state.object_capability_records.end()) {
+    return derivation;
+  }
+  // The records are ordered by source incarnation, so the first one at the
+  // winning authority is the one that is reported.
+  const Folded<ObjectCapabilityValue>* chosen = nullptr;
+  bool differing = false;
+  std::vector<Attestation> claims;
+  for (const auto& entry : capability->second) {
+    if (detail::session_is_fenced(state, entry.first)) {
+      continue;
+    }
+    if (chosen == nullptr || chosen->meta.authority < entry.second.meta.authority) {
+      chosen = &entry.second;
+      claims.clear();
+      differing = false;
+    } else if (!(entry.second.meta.authority == chosen->meta.authority)) {
+      continue;
+    } else if (!(entry.second.value.capability == chosen->value.capability)) {
+      differing = true;
+    }
+    claims.push_back(entry.second.meta);
+  }
+  if (chosen != nullptr) {
+    derivation.capability = chosen->value.capability;
+    if (differing) {
+      derivation.differing = std::move(claims);
+    }
+  }
+  return derivation;
+}
+
 ObjectSideDescriptor side_descriptor_of(const RegistryState& state, const ObjectId& object, const SideIndex& side) {
   const Folded<ObjectRegistrationValue>* registration = winning_registration(state, object);
   if (registration == nullptr || side.value >= registration->value.descriptor.sides.size()) {
@@ -507,9 +604,24 @@ ObjectSideDescriptor side_descriptor_of(const RegistryState& state, const Object
   return registration->value.descriptor.sides[side.value];
 }
 
-ObjectIncarnation subject_incarnation_of(const SubjectValue& value) noexcept {
-  return value.object_incarnation;
+/// The side as a port sees it: what the side does not declare is described by
+/// the nominal capability of the object.
+ObjectSideDescriptor effective_side_of(const RegistryState& state, const ObjectSideRef& subject) {
+  ObjectSideDescriptor side = side_descriptor_of(state, subject.object, subject.side);
+  if (side.connector == ConnectorClass::Unknown || side.media == MediaClass::Unknown) {
+    const NominalCapability nominal = nominal_capability_of(state, subject.object).capability;
+    if (side.connector == ConnectorClass::Unknown) {
+      side.connector = nominal.connector;
+    }
+    if (side.media == MediaClass::Unknown) {
+      side.media = nominal.media;
+    }
+  }
+  return side;
 }
+
+/// True when the object is quarantined, removed or retired.
+bool object_excluded(const RegistryState& state, const ObjectId& object);
 
 /// Derives one object side from its own records alone.
 struct SubjectDerivation {
@@ -518,9 +630,14 @@ struct SubjectDerivation {
   ValidationState validation = ValidationState::Unvalidated;
   Authority authority{};
   ObjectIncarnation incarnation{1};
+  /// The ports the winning claims name, each with its slot and with the claims
+  /// that name it. The three lists run in parallel.
   std::vector<PortRef> ports;
   std::vector<AttachmentSlot> slots;
+  std::vector<std::vector<Attestation>> port_claims;
   std::vector<Attestation> top;
+  /// Claims about this side at a lower authority than the winning ones.
+  std::vector<Attestation> overridden;
 };
 
 /// Accept predicate shared by every consumer of subject records: the session
@@ -543,7 +660,7 @@ SubjectDerivation derive_subject(const RegistryState& state,
                                  ValidationPolicy policy) {
   SubjectDerivation derivation;
   derivation.incarnation = detail::object_incarnation_of(state, subject.object);
-  if (!detail::object_exists(state, subject.object)) {
+  if (!side_exists(state, subject) || object_excluded(state, subject.object)) {
     return derivation;
   }
   const auto found = state.subject_records.find(subject);
@@ -558,8 +675,11 @@ SubjectDerivation derive_subject(const RegistryState& state,
                                                      if (!subject_record_live(state, owner, record, policy)) {
                                                        return false;
                                                      }
+                                                     // A port that is not registered yet leaves the
+                                                     // claim pending, not effective.
                                                      return record.value.object_incarnation == current &&
-                                                            record.value.attached;
+                                                            record.value.attached &&
+                                                            detail::port_exists(state, record.value.port);
                                                    });
   ClaimSet detached = collect_claims<SubjectValue>(found->second, policy,
                                                    [&](const SourceIncarnationKey& owner,
@@ -580,11 +700,13 @@ SubjectDerivation derive_subject(const RegistryState& state,
   const bool detached_wins = detached.any && (!attached.any || attached.authority < detached.authority);
   if (!attached_wins && !detached_wins) {
     derivation.state = PortAttachmentState::Conflicting;
-    derivation.authority = attached.any ? attached.authority : detached.authority;
-    derivation.validation = combine_validation(
-        (attached.any && attached.validation != ValidationState::Unvalidated) ||
-            (detached.any && detached.validation != ValidationState::Unvalidated),
-        attached.validation == ValidationState::Validated || detached.validation == ValidationState::Validated);
+    derivation.authority = attached.authority;
+    derivation.validation = combine_validation(attached.validation != ValidationState::Unvalidated ||
+                                                   detached.validation != ValidationState::Unvalidated,
+                                               attached.validation == ValidationState::Validated &&
+                                                   detached.validation == ValidationState::Validated);
+    derivation.top = attached.top;
+    derivation.top.insert(derivation.top.end(), detached.top.begin(), detached.top.end());
     return derivation;
   }
   if (detached_wins) {
@@ -597,28 +719,38 @@ SubjectDerivation derive_subject(const RegistryState& state,
   derivation.authority = attached.authority;
   derivation.validation = attached.validation;
   derivation.top = attached.top;
+  derivation.overridden = attached.lower;
+  derivation.overridden.insert(derivation.overridden.end(), detached.top.begin(), detached.top.end());
+  derivation.overridden.insert(derivation.overridden.end(), detached.lower.begin(), detached.lower.end());
+
+  std::vector<const Folded<SubjectValue>*> winners;
   for (const auto& entry : found->second) {
     if (!subject_record_live(state, entry.first, entry.second, policy)) {
       continue;
     }
-    if (entry.second.value.object_incarnation != current || !entry.second.value.attached) {
+    if (entry.second.value.object_incarnation != current || !entry.second.value.attached ||
+        !detail::port_exists(state, entry.second.value.port)) {
       continue;
     }
     if (!(entry.second.meta.authority == attached.authority)) {
       continue;
     }
-    derivation.ports.push_back(entry.second.value.port);
-    derivation.slots.push_back(entry.second.value.slot);
+    winners.push_back(&entry.second);
   }
-  std::sort(derivation.ports.begin(), derivation.ports.end());
-  derivation.ports.erase(std::unique(derivation.ports.begin(), derivation.ports.end()), derivation.ports.end());
+  // Grouped by port; inside a port the order of the owners is kept.
+  std::stable_sort(winners.begin(), winners.end(), [](const auto* left, const auto* right) {
+    return left->value.port < right->value.port;
+  });
+  for (const Folded<SubjectValue>* winner : winners) {
+    if (derivation.ports.empty() || !(derivation.ports.back() == winner->value.port)) {
+      derivation.ports.push_back(winner->value.port);
+      derivation.slots.push_back(winner->value.slot);
+      derivation.port_claims.emplace_back();
+    }
+    derivation.port_claims.back().push_back(winner->meta);
+  }
   derivation.state = derivation.ports.size() > 1 ? PortAttachmentState::Conflicting : PortAttachmentState::Attached;
   return derivation;
-}
-
-bool subject_double_booked(const RegistryState& state, const ObjectSideRef& subject, ValidationPolicy policy) {
-  const SubjectDerivation derivation = derive_subject(state, subject, policy);
-  return derivation.state == PortAttachmentState::Conflicting && derivation.ports.size() > 1;
 }
 
 bool connector_compatible(const ObjectSideDescriptor& side, const PortCapability& capability) noexcept {
@@ -688,20 +820,25 @@ LifecycleAction lifecycle_action_of(const RegistryState& state,
     }
   }
 
+  // A reincarnation says that the new unit is present. What a source says about
+  // that unit afterwards, at the same authority, is the newer word.
+  bool asserted = false;
+  for (const Candidate& candidate : candidates) {
+    asserted = asserted || (candidate.authority == best && !candidate.from_reincarnation);
+  }
+
   bool saw_present = false;
   bool saw_retired = false;
   bool saw_removed = false;
   bool saw_quarantined = false;
-  bool present_from_reincarnation = false;
   for (const Candidate& candidate : candidates) {
-    if (!(candidate.authority == best)) {
+    if (!(candidate.authority == best) || (asserted && candidate.from_reincarnation)) {
       continue;
     }
     citations.push_back(candidate.meta);
     switch (candidate.action) {
       case LifecycleAction::Present:
         saw_present = true;
-        present_from_reincarnation = present_from_reincarnation || candidate.from_reincarnation;
         break;
       case LifecycleAction::Retired:
         saw_retired = true;
@@ -730,13 +867,10 @@ LifecycleAction lifecycle_action_of(const RegistryState& state,
     return LifecycleAction::Present;
   }
   // Retirement is sticky: another source at the same authority cannot bring a
-  // retired identity back by declaring it present. Only a reincarnation at the
-  // same authority, or a strictly higher authority, restores it. Within one
-  // source stream the newest generation always wins, so the source that
-  // retired the object can also correct itself.
-  if (saw_retired && saw_present && present_from_reincarnation && distinct == 2) {
-    return LifecycleAction::Present;
-  }
+  // retired identity back by declaring it present. Only a reincarnation, which
+  // leaves the retired unit behind, or a strictly higher authority restores it.
+  // Within one source stream the newest generation always wins, so the source
+  // that retired the object can also correct itself.
   if (saw_retired) {
     return LifecycleAction::Retired;
   }
@@ -785,12 +919,6 @@ LifecycleDerivation derive_lifecycle(const RegistryState& state,
     derivation.state = LifecycleState::Registered;
   }
   return derivation;
-}
-
-/// True when the object is excluded from the authoritative graph.
-bool object_excluded(const LifecycleDerivation& lifecycle) noexcept {
-  return lifecycle.state == LifecycleState::Quarantined || lifecycle.state == LifecycleState::Removed ||
-         lifecycle.state == LifecycleState::Retired;
 }
 
 } // namespace
@@ -873,6 +1001,9 @@ struct Registry::Impl {
   std::deque<RefusalView> refusals;
   mutable std::shared_mutex mutex;
   bool closed = false;
+  /// Set while Open replays the store. A stored record was acknowledged by the
+  /// run that wrote it, so a bound or a label rule never drops it again.
+  bool replaying = false;
 
   /// Physical label to the objects that have registered it. The label reuse
   /// rule needs this lookup; scanning every object on every registration would
@@ -926,7 +1057,7 @@ struct Registry::Impl {
       }
     }
     if (!already_present) {
-      folded.superseded.push_back(folded.meta);
+      folded.superseded.push_back(detail::superseded_record(folded.meta, &folded.value));
     }
     std::sort(folded.superseded.begin(),
               folded.superseded.end(),
@@ -948,7 +1079,7 @@ struct Registry::Impl {
   /// An attestation that is already the winner, or already in the ring, is
   /// ignored, so replaying a record does not grow the ring.
   template <class Key, class T>
-  void fold_losing(std::map<Key, Folded<T>>& slots, const Key& key, const Attestation& meta) {
+  void fold_losing(std::map<Key, Folded<T>>& slots, const Key& key, const Attestation& meta, const T* value) {
     auto found = slots.find(key);
     if (found == slots.end()) {
       return;
@@ -962,7 +1093,7 @@ struct Registry::Impl {
         return;
       }
     }
-    folded.superseded.push_back(meta);
+    folded.superseded.push_back(detail::superseded_record(meta, value));
     std::sort(folded.superseded.begin(),
               folded.superseded.end(),
               [](const Attestation& left, const Attestation& right) {
@@ -981,51 +1112,104 @@ struct Registry::Impl {
     if (change.ring_object_registration) {
       auto group = state.object_registrations.find(change.object);
       if (group != state.object_registrations.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.object_registration);
       }
     }
     if (change.ring_endpoint_registration) {
       auto group = state.endpoint_registrations.find(change.endpoint);
       if (group != state.endpoint_registrations.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.endpoint_registration);
       }
     }
     if (change.ring_subject) {
       auto group = state.subject_records.find(change.subject);
       if (group != state.subject_records.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.subject_value);
       }
     }
     if (change.ring_lifecycle) {
       auto group = state.lifecycle_records.find(change.lifecycle_object);
       if (group != state.lifecycle_records.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.lifecycle);
       }
     }
     if (change.ring_reincarnation) {
       auto group = state.reincarnation_records.find(change.reincarnation_object);
       if (group != state.reincarnation_records.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.reincarnation);
       }
     }
     if (change.ring_object_capability) {
       auto group = state.object_capability_records.find(change.capability_object);
       if (group != state.object_capability_records.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.object_capability);
       }
     }
     if (change.ring_port_capability) {
       auto group = state.port_capability_records.find(change.capability_port);
       if (group != state.port_capability_records.end()) {
-        fold_losing(group->second, change.meta.owner, change.meta);
+        fold_losing(group->second, change.meta.owner, change.meta, &change.port_capability);
       }
     }
     for (const PortSlotKey& key : change.ring_port_keys) {
       auto group = state.port_records.find(key.port);
       if (group != state.port_records.end()) {
-        fold_losing(group->second, key, change.meta);
+        const PortValue* const not_kept = nullptr;
+        fold_losing(group->second, key, change.meta, not_kept);
       }
     }
+  }
+
+  /// True when a change would only repeat what the supersession rings already
+  /// hold: the same record, sent again after a newer generation took its keys.
+  [[nodiscard]] bool already_in_history(const StagedChange& change) const {
+    if (change.has_object_registration || change.has_endpoint_registration || change.has_subject ||
+        !change.port_updates.empty() || change.has_lifecycle || change.has_reincarnation ||
+        change.has_object_capability || change.has_port_capability) {
+      return false;
+    }
+    bool held = true;
+    auto look = [&](const auto& groups, const auto& primary, const auto& owner) {
+      const auto group = groups.find(primary);
+      if (group == groups.end()) {
+        return;
+      }
+      const auto folded = group->second.find(owner);
+      if (folded == group->second.end()) {
+        return;
+      }
+      for (const Attestation& existing : folded->second.superseded) {
+        if (existing.evidence == change.meta.evidence && existing.generation == change.meta.generation) {
+          return;
+        }
+      }
+      held = false;
+    };
+    if (change.ring_object_registration) {
+      look(state.object_registrations, change.object, change.meta.owner);
+    }
+    if (change.ring_endpoint_registration) {
+      look(state.endpoint_registrations, change.endpoint, change.meta.owner);
+    }
+    if (change.ring_subject) {
+      look(state.subject_records, change.subject, change.meta.owner);
+    }
+    if (change.ring_lifecycle) {
+      look(state.lifecycle_records, change.lifecycle_object, change.meta.owner);
+    }
+    if (change.ring_reincarnation) {
+      look(state.reincarnation_records, change.reincarnation_object, change.meta.owner);
+    }
+    if (change.ring_object_capability) {
+      look(state.object_capability_records, change.capability_object, change.meta.owner);
+    }
+    if (change.ring_port_capability) {
+      look(state.port_capability_records, change.capability_port, change.meta.owner);
+    }
+    for (const PortSlotKey& key : change.ring_port_keys) {
+      look(state.port_records, key.port, key);
+    }
+    return held;
   }
 
   void apply_change(const StagedChange& change) {
@@ -1074,10 +1258,13 @@ struct Registry::Impl {
   bool persist_evidence(const Evidence& evidence, Timestamp received_at);
   void decide(const Evidence& evidence, const Attestation& meta, StagedChange& change, IngestResult& result) const;
 
-  void note_refusal(const IngestResult& result) {
+  void note_refusal(const IngestResult& result, const EvidenceHeader& header) {
     RefusalView view;
     view.evidence = result.evidence;
     view.kind = result.kind;
+    view.source = header.source;
+    view.incarnation = header.incarnation;
+    view.generation = header.generation;
     view.disposition = result.disposition;
     view.detail = result.detail;
     refusals.push_back(std::move(view));
@@ -1213,15 +1400,28 @@ void Registry::Impl::decide(const Evidence& evidence,
     return key;
   };
 
-  auto port_capacity_reached = [&](const PortRef& port, const PortSlotKey& key) {
+  auto port_key_stored = [&](const PortSlotKey& key) {
+    const auto found = state.port_records.find(key.port);
+    return found != state.port_records.end() && found->second.find(key) != found->second.end();
+  };
+
+  // @p staged counts the keys this record already adds to the same port.
+  auto port_capacity_reached = [&](const PortRef& port, const PortSlotKey& key, std::size_t staged) {
+    if (port_key_stored(key)) {
+      return false;
+    }
     const auto found = state.port_records.find(port);
-    if (found == state.port_records.end()) {
-      return false;
-    }
-    if (found->second.find(key) != found->second.end()) {
-      return false;
-    }
-    return found->second.size() >= limits.max_claim_records_per_port;
+    const std::size_t stored = found == state.port_records.end() ? 0 : found->second.size();
+    return stored + staged >= limits.max_claim_records_per_port;
+  };
+
+  // Claims may name objects and ports that are not registered yet. They are
+  // bounded like the registrations they wait for.
+  const std::uint64_t max_sides = std::uint64_t{limits.max_objects} * limits.max_sides_per_object;
+  const std::uint64_t max_ports = std::uint64_t{limits.max_endpoints} * limits.max_ports_per_endpoint;
+  auto refuse_pending_capacity = [&]() {
+    result.disposition = IngestDisposition::RefusedCapacity;
+    result.detail = "the registry has reached its limit of claims about unregistered objects and ports";
   };
 
   // The record kinds that touch several claim keys resolve each key on its own:
@@ -1264,7 +1464,7 @@ void Registry::Impl::decide(const Evidence& evidence,
         return;
       }
 
-      if (!descriptor.physical_label.empty()) {
+      if (!replaying && !descriptor.physical_label.empty()) {
         for (const ObjectId& holder : label_holders(descriptor.physical_label)) {
           if (holder == descriptor.id) {
             continue;
@@ -1295,7 +1495,8 @@ void Registry::Impl::decide(const Evidence& evidence,
         }
       }
 
-      if (group == state.object_registrations.end() && state.object_registrations.size() >= limits.max_objects) {
+      if (!replaying && group == state.object_registrations.end() &&
+          state.object_registrations.size() >= limits.max_objects) {
         result.disposition = IngestDisposition::RefusedCapacity;
         result.detail = "the registry has reached its object limit";
         return;
@@ -1338,7 +1539,7 @@ void Registry::Impl::decide(const Evidence& evidence,
         result.detail = "a newer generation of this source already registered the endpoint";
         return;
       }
-      if (group == state.endpoint_registrations.end() &&
+      if (!replaying && group == state.endpoint_registrations.end() &&
           state.endpoint_registrations.size() >= limits.max_endpoints) {
         result.disposition = IngestDisposition::RefusedCapacity;
         result.detail = "the registry has reached its endpoint limit";
@@ -1408,10 +1609,29 @@ void Registry::Impl::decide(const Evidence& evidence,
         change.subject_value.slot = updates.front().key.slot;
       }
 
-      for (const PortUpdate& update : updates) {
-        if (port_capacity_reached(update.key.port, update.key)) {
-          result.disposition = IngestDisposition::RefusedCapacity;
-          result.detail = "the port already carries the maximum number of distinct claims";
+      const Folded<ObjectRegistrationValue>* registration = winning_registration(state, subject.object);
+      const bool side_known =
+          registration != nullptr && subject.side.value < registration->value.descriptor.sides.size();
+      if (!replaying) {
+        std::uint64_t new_ports = 0;
+        for (std::size_t index = 0; index < updates.size(); ++index) {
+          const PortUpdate& update = updates[index];
+          const bool shares_port = index > 0 && updates.front().key.port == update.key.port &&
+                                   !port_key_stored(updates.front().key);
+          if (port_capacity_reached(update.key.port, update.key, shares_port ? 1 : 0)) {
+            result.disposition = IngestDisposition::RefusedCapacity;
+            result.detail = "the port already carries the maximum number of distinct claims";
+            return;
+          }
+          if (!shares_port && state.port_records.find(update.key.port) == state.port_records.end() &&
+              !detail::port_exists(state, update.key.port)) {
+            ++new_ports;
+          }
+        }
+        const bool new_side = !side_known && state.subject_records.find(subject) == state.subject_records.end();
+        if ((new_ports > 0 && state.port_records.size() + new_ports > max_ports) ||
+            (new_side && state.subject_records.size() >= max_sides)) {
+          refuse_pending_capacity();
           return;
         }
       }
@@ -1440,7 +1660,9 @@ void Registry::Impl::decide(const Evidence& evidence,
       const KeyPlan subject_plan = plan_of(subject_outcome);
       bool collision = subject_plan.collision;
       for (const KeyPlan& plan : port_outcomes) {
-        collision = collision || plan.collision;
+        // The side already holds this generation, and the record that wrote it
+        // did not name this port: the generation would carry a second fact.
+        collision = collision || plan.collision || (!replaying && subject_plan.duplicate && plan.write);
       }
       if (collision) {
         result.disposition = IngestDisposition::RefusedConflict;
@@ -1481,8 +1703,20 @@ void Registry::Impl::decide(const Evidence& evidence,
         return;
       }
 
+      // An occupied port counts only while the same record still owns the side.
+      // Once a newer generation owns the side, only an emptied port is news.
+      bool contributes = subject_plan.write;
+      for (std::size_t index = 0; index < updates.size(); ++index) {
+        contributes = contributes || (port_outcomes[index].write && updates[index].value.empty);
+      }
+      if (!contributes) {
+        result.disposition = IngestDisposition::AcceptedSuperseded;
+        result.detail = "a newer generation of this source already owns the object side";
+        return;
+      }
+
       const ObjectIncarnation current = detail::object_incarnation_of(state, subject.object);
-      bool pending = !detail::object_exists(state, subject.object);
+      bool pending = !side_known;
       for (const PortUpdate& update : updates) {
         pending = pending || !detail::port_exists(state, update.key.port);
       }
@@ -1502,9 +1736,7 @@ void Registry::Impl::decide(const Evidence& evidence,
       if (group != state.lifecycle_records.end()) {
         const auto existing = group->second.find(meta.owner);
         if (existing != group->second.end()) {
-          outcome = compare_generation(existing->second.meta, meta,
-                                       existing->second.value.action == payload.action &&
-                                           existing->second.value.reason == payload.reason);
+          outcome = compare_generation(existing->second.meta, meta, existing->second.value == change.lifecycle);
         }
       }
       if (outcome == GenerationOutcome::Collision) {
@@ -1526,6 +1758,11 @@ void Registry::Impl::decide(const Evidence& evidence,
         return;
       }
 
+      if (!replaying && group == state.lifecycle_records.end() && !detail::object_exists(state, payload.object) &&
+          state.lifecycle_records.size() >= limits.max_objects) {
+        refuse_pending_capacity();
+        return;
+      }
       const ObjectIncarnation current = detail::object_incarnation_of(state, payload.object);
       change.has_lifecycle = true;
       change.apply = true;
@@ -1555,6 +1792,13 @@ void Registry::Impl::decide(const Evidence& evidence,
                                        existing->second.value.from == value.from &&
                                            existing->second.value.serial_like == value.serial_like &&
                                            existing->second.value.reason == value.reason);
+          // The incarnation is the maximum over all targets, so the record that
+          // reaches furthest owns the key and the generation only breaks ties.
+          if (outcome == GenerationOutcome::Insert && value.target < existing->second.value.target) {
+            outcome = GenerationOutcome::Superseded;
+          } else if (outcome == GenerationOutcome::Superseded && value.target > existing->second.value.target) {
+            outcome = GenerationOutcome::Insert;
+          }
         }
       }
       if (outcome == GenerationOutcome::Collision) {
@@ -1572,10 +1816,15 @@ void Registry::Impl::decide(const Evidence& evidence,
         change.apply = true;
         change.ring_reincarnation = true;
         result.disposition = IngestDisposition::AcceptedSuperseded;
-        result.detail = "a newer generation of this source already asserted a reincarnation";
+        result.detail = "this source already asserted a reincarnation that is newer or reaches further";
         return;
       }
       if (!detail::object_exists(state, payload.object)) {
+        if (!replaying && group == state.reincarnation_records.end() &&
+            state.reincarnation_records.size() >= limits.max_objects) {
+          refuse_pending_capacity();
+          return;
+        }
         change.has_reincarnation = true;
         change.apply = true;
         finish(IngestDisposition::AcceptedPendingReference, false, false);
@@ -1583,8 +1832,10 @@ void Registry::Impl::decide(const Evidence& evidence,
       }
       const ObjectIncarnation current = detail::object_incarnation_of(state, payload.object);
       if (value.target <= current) {
+        // Stored like every other claim: which of two sources said it first must
+        // not decide what the registry holds.
         change.apply = true;
-        change.ring_reincarnation = true;
+        change.has_reincarnation = true;
         result.disposition = IngestDisposition::AcceptedSuperseded;
         result.detail = "the object is already at incarnation " + std::to_string(current.value) + " or beyond";
         return;
@@ -1625,6 +1876,12 @@ void Registry::Impl::decide(const Evidence& evidence,
         change.ring_object_capability = true;
         result.disposition = IngestDisposition::AcceptedSuperseded;
         result.detail = "a newer generation of this source already published the capability";
+        return;
+      }
+      if (!replaying && group == state.object_capability_records.end() &&
+          !detail::object_exists(state, payload.object) &&
+          state.object_capability_records.size() >= limits.max_objects) {
+        refuse_pending_capacity();
         return;
       }
       change.has_object_capability = true;
@@ -1668,6 +1925,11 @@ void Registry::Impl::decide(const Evidence& evidence,
         result.detail = "a newer generation of this source already published the port capability";
         return;
       }
+      if (!replaying && group == state.port_capability_records.end() && !detail::port_exists(state, payload.port) &&
+          state.port_capability_records.size() >= max_ports) {
+        refuse_pending_capacity();
+        return;
+      }
       change.has_port_capability = true;
       change.apply = true;
       finish(detail::port_exists(state, payload.port) ? IngestDisposition::Accepted
@@ -1696,33 +1958,43 @@ IngestResult Registry::Impl::ingest_locked(const Evidence& evidence,
     return result;
   }
 
+  const SourceIncarnationKey key{evidence.header.source, evidence.header.incarnation};
+  const auto known_session = state.sessions.find(key);
+  auto refuse = [&](IngestDisposition disposition, std::string detail) {
+    result.disposition = disposition;
+    result.detail = std::move(detail);
+    if (known_session != state.sessions.end()) {
+      result.high_water = known_session->second.high_water;
+    }
+    if (persist) {
+      if (known_session != state.sessions.end()) {
+        ++known_session->second.refused;
+      }
+      note_refusal(result, evidence.header);
+    }
+  };
+
   std::string error;
   if (!validate_evidence_shape(evidence, limits, error)) {
-    result.disposition = IngestDisposition::RefusedInvalid;
-    result.detail = std::move(error);
-    if (persist) {
-      note_refusal(result);
-    }
+    refuse(IngestDisposition::RefusedInvalid, std::move(error));
+    return result;
+  }
+  if (persist && evidence.header.observed_at == kUnsetTimestamp) {
+    refuse(IngestDisposition::RefusedInvalid, "the observation time is not set");
     return result;
   }
 
   const auto source = state.sources.find(evidence.header.source);
   if (source == state.sources.end() || !source->second.described) {
-    result.disposition = IngestDisposition::RefusedUnknownSource;
-    result.detail = "the source is not registered; open a session before publishing";
-    if (persist) {
-      note_refusal(result);
-    }
+    refuse(IngestDisposition::RefusedUnknownSource,
+           "the source is not registered; open a session before publishing");
     return result;
   }
-  const SourceIncarnationKey key{evidence.header.source, evidence.header.incarnation};
-  if (state.sessions.find(key) == state.sessions.end()) {
-    result.disposition = IngestDisposition::RefusedUnknownSource;
-    result.detail = "no session is open for source incarnation " +
-                    std::to_string(evidence.header.incarnation.value);
-    if (persist) {
-      note_refusal(result);
-    }
+  // A session that was closed, or that was only recovered from the store, has
+  // to be opened again before its source may publish.
+  if (known_session == state.sessions.end() || (persist && !known_session->second.live)) {
+    refuse(IngestDisposition::RefusedUnknownSource,
+           "no session is open for source incarnation " + std::to_string(evidence.header.incarnation.value));
     return result;
   }
 
@@ -1733,12 +2005,20 @@ IngestResult Registry::Impl::ingest_locked(const Evidence& evidence,
   meta.observed_at = evidence.header.observed_at;
   meta.received_at = received_at;
   meta.provenance = evidence.header.provenance;
-  meta.authority = source->second.descriptor.authority;
+  // A late record of a replaced incarnation keeps the authority that
+  // incarnation was opened with; the descriptor already belongs to its successor.
+  meta.authority = known_session->second.authority_known ? known_session->second.authority
+                                                         : source->second.descriptor.authority;
   meta.object_incarnation = object_incarnation_of_evidence(evidence);
   meta.asserted_in_lifetime = live;
 
   StagedChange change;
   decide(evidence, meta, change, result);
+  if (change.apply && result.disposition == IngestDisposition::AcceptedSuperseded && already_in_history(change)) {
+    change.apply = false;
+    result.disposition = IngestDisposition::Duplicate;
+    result.detail = "the record is already stored as history";
+  }
 
   if (change.apply && is_accepted(result.disposition)) {
     if (persist && !persist_evidence(evidence, received_at)) {
@@ -1751,8 +2031,10 @@ IngestResult Registry::Impl::ingest_locked(const Evidence& evidence,
     }
   }
 
-  SessionRecord& session = state.sessions[key];
-  if (evidence.header.generation > session.high_water) {
+  SessionRecord& session = known_session->second;
+  // A refused record is not part of the stream: it moves neither the highest
+  // generation nor the count of skipped ones.
+  if (is_accepted(result.disposition) && evidence.header.generation > session.high_water) {
     if (session.high_water.value != 0) {
       session.missing_generations += evidence.header.generation.value - session.high_water.value - 1;
     }
@@ -1766,7 +2048,7 @@ IngestResult Registry::Impl::ingest_locked(const Evidence& evidence,
   } else {
     ++session.refused;
     if (persist) {
-      note_refusal(result);
+      note_refusal(result, evidence.header);
     }
   }
   result.high_water = session.high_water;
@@ -1788,6 +2070,25 @@ PortView derive_port_view(const RegistryState& state,
   view.port = port;
   view.capability = port_capability_of(state, port);
 
+  // A claim about a port that is not registered yet is pending: it becomes
+  // effective once the endpoint is registered, and not before.
+  if (!detail::port_exists(state, port)) {
+    return view;
+  }
+
+  const std::vector<Attestation> capability_claims = port_capability_disagreement(state, port);
+  if (!capability_claims.empty()) {
+    ConflictNote note;
+    note.reason = ConflictReason::CapabilityConflict;
+    note.port = port;
+    note.detail = "equal authority declares different capabilities for this port";
+    for (const Attestation& attestation : capability_claims) {
+      note.claims.push_back(to_provenance(attestation));
+    }
+    std::sort(note.claims.begin(), note.claims.end(), claim_order);
+    view.conflicts.push_back(std::move(note));
+  }
+
   const auto records = state.port_records.find(port);
   if (records == state.port_records.end() || records->second.empty()) {
     return view;
@@ -1799,6 +2100,9 @@ PortView derive_port_view(const RegistryState& state,
     const Folded<PortValue>* record;
   };
   std::vector<LiveRecord> live;
+  // Claims that put a side here although a higher authority puts it elsewhere.
+  std::vector<LiveRecord> outranked;
+  std::map<ObjectSideRef, SubjectDerivation> positions;
   for (const auto& entry : records->second) {
     const SourceIncarnationKey& owner = entry.first.owner;
     const Folded<PortValue>& folded = entry.second;
@@ -1806,7 +2110,7 @@ PortView derive_port_view(const RegistryState& state,
       continue;
     }
     const PortValue& value = folded.value;
-    if (!detail::object_exists(state, value.subject.object) || object_excluded(state, value.subject.object)) {
+    if (!detail::object_exists(state, value.subject.object)) {
       continue;
     }
     const ObjectIncarnation current = detail::object_incarnation_of(state, value.subject.object);
@@ -1829,6 +2133,20 @@ PortView derive_port_view(const RegistryState& state,
       if (!subject_value.attached || !(subject_value.port == port) || !(subject_value.slot == entry.first.slot) ||
           !(subject_value.object_incarnation == current) ||
           !(owner_entry->second.meta.generation == folded.meta.generation)) {
+        continue;
+      }
+      auto position = positions.find(value.subject);
+      if (position == positions.end()) {
+        position = positions.emplace(value.subject, derive_subject(state, value.subject, policy)).first;
+      }
+      const SubjectDerivation& where = position->second;
+      if (!where.has_records) {
+        // The object is out of the graph, or it has no such side.
+        continue;
+      }
+      if (folded.meta.authority < where.authority &&
+          std::find(where.ports.begin(), where.ports.end(), port) == where.ports.end()) {
+        outranked.push_back(LiveRecord{owner, entry.first.slot, &folded});
         continue;
       }
     }
@@ -1870,14 +2188,19 @@ PortView derive_port_view(const RegistryState& state,
 
   std::vector<ClaimProvenance> overridden;
   std::uint32_t overridden_total = 0;
-  for (const LiveRecord& record : live) {
-    if (record.record->meta.authority == best) {
-      continue;
-    }
+  auto override_claim = [&](const LiveRecord& record) {
     ++overridden_total;
     if (overridden.size() < limits.max_overridden_reported) {
       overridden.push_back(to_provenance(record.record->meta));
     }
+  };
+  for (const LiveRecord& record : live) {
+    if (!(record.record->meta.authority == best)) {
+      override_claim(record);
+    }
+  }
+  for (const LiveRecord& record : outranked) {
+    override_claim(record);
   }
   std::sort(overridden.begin(), overridden.end(), claim_order);
 
@@ -1895,15 +2218,31 @@ PortView derive_port_view(const RegistryState& state,
   subjects.erase(std::unique(subjects.begin(), subjects.end()), subjects.end());
 
   bool double_booked = false;
+  bool detached_elsewhere = false;
   for (const ObjectSideRef& subject : subjects) {
-    if (subject_double_booked(state, subject, policy)) {
-      double_booked = true;
+    const SubjectDerivation& where = positions.at(subject);
+    if (where.state == PortAttachmentState::Conflicting) {
+      double_booked = double_booked || where.ports.size() > 1;
+      detached_elsewhere = detached_elsewhere || where.ports.empty();
     }
   }
   const bool too_many = subjects.size() > view.capability.max_simultaneous_attachments;
-  const bool mixed = !empty.empty();
-  view.state = (too_many || mixed || double_booked) ? PortAttachmentState::Conflicting
-                                                    : PortAttachmentState::Attached;
+  // On a port that admits one attachment every claim is about the same place.
+  // On a wider port an empty slot says nothing about the slots beside it.
+  const bool one_place = view.capability.max_simultaneous_attachments <= 1;
+  std::set<AttachmentSlot> empty_slots;
+  for (const LiveRecord* record : empty) {
+    empty_slots.insert(record->slot);
+  }
+  std::set<AttachmentSlot> disputed_slots;
+  for (const LiveRecord* record : occupied) {
+    if (!empty.empty() && (one_place || empty_slots.count(record->slot) != 0)) {
+      disputed_slots.insert(record->slot);
+    }
+  }
+  const bool mixed = !disputed_slots.empty();
+  view.state = (too_many || mixed || double_booked || detached_elsewhere) ? PortAttachmentState::Conflicting
+                                                                          : PortAttachmentState::Attached;
 
   for (const ObjectSideRef& subject : subjects) {
     AttachmentEdge edge;
@@ -1919,15 +2258,19 @@ PortView derive_port_view(const RegistryState& state,
       if (!(record->record->value.subject == subject)) {
         continue;
       }
+      if (edge.claims.empty()) {
+        // The first owner names the slot, as it does in the object's own view.
+        edge.slot = record->slot;
+        edge.object_incarnation = record->record->value.object_incarnation;
+      }
       edge.claims.push_back(to_provenance(record->record->meta));
-      edge.slot = record->slot;
-      edge.object_incarnation = record->record->value.object_incarnation;
       edge_any = edge_any || record->record->meta.asserted_in_lifetime;
       edge_all = edge_all && record->record->meta.asserted_in_lifetime;
     }
     std::sort(edge.claims.begin(), edge.claims.end(), claim_order);
     edge.validation = combine_validation(edge_any, edge_all);
-    const ObjectSideDescriptor descriptor = side_descriptor_of(state, subject.object, subject.side);
+
+    const ObjectSideDescriptor descriptor = effective_side_of(state, subject);
     edge.connector_compatible = connector_compatible(descriptor, view.capability);
     edge.media_compatible = media_compatible(descriptor, view.capability);
     if (!edge.connector_compatible) {
@@ -1969,7 +2312,7 @@ PortView derive_port_view(const RegistryState& state,
     note.port = port;
     note.detail = "equal authority asserts both that the port is empty and that it is occupied";
     for (const LiveRecord& record : live) {
-      if (!(record.record->meta.authority == best)) {
+      if (!(record.record->meta.authority == best) || (!one_place && disputed_slots.count(record.slot) == 0)) {
         continue;
       }
       note.claims.push_back(to_provenance(record.record->meta));
@@ -1977,41 +2320,40 @@ PortView derive_port_view(const RegistryState& state,
     std::sort(note.claims.begin(), note.claims.end(), claim_order);
     view.conflicts.push_back(std::move(note));
   }
-  if (double_booked) {
-    for (const ObjectSideRef& subject : subjects) {
-      if (!subject_double_booked(state, subject, policy)) {
-        continue;
-      }
-      ConflictNote note;
-      note.reason = ConflictReason::ObjectSideDoubleBooked;
-      note.subject = subject;
-      note.port = port;
-      note.detail = "the object side is claimed at more than one port at the same authority";
-      const SubjectDerivation derivation = derive_subject(state, subject, policy);
-      for (const Attestation& attestation : derivation.top) {
-        note.claims.push_back(to_provenance(attestation));
-      }
-      std::sort(note.claims.begin(), note.claims.end(), claim_order);
-      view.conflicts.push_back(std::move(note));
+  for (const ObjectSideRef& subject : subjects) {
+    const SubjectDerivation& where = positions.at(subject);
+    if (where.state != PortAttachmentState::Conflicting) {
+      continue;
     }
+    const bool elsewhere = where.ports.size() > 1;
+    if (!elsewhere && mixed) {
+      continue;
+    }
+    ConflictNote note;
+    note.reason = elsewhere ? ConflictReason::ObjectSideDoubleBooked : ConflictReason::EmptyAndOccupied;
+    note.subject = subject;
+    note.port = port;
+    note.detail = elsewhere ? "the object side is claimed at more than one port at the same authority"
+                            : "equal authority asserts both that the object side is attached and that it is not";
+    for (const Attestation& attestation : where.top) {
+      note.claims.push_back(to_provenance(attestation));
+    }
+    std::sort(note.claims.begin(), note.claims.end(), claim_order);
+    view.conflicts.push_back(std::move(note));
   }
-  std::sort(view.edges.begin(), view.edges.end(), [](const AttachmentEdge& left, const AttachmentEdge& right) {
-    return left.subject < right.subject;
-  });
   return view;
 }
 
 std::vector<LifecycleEvent> collect_history(const RegistryState& state,
                                             const ObjectId& object,
-                                            const Limits& limits,
                                             std::uint32_t max_events,
                                             std::uint32_t& dropped) {
   std::vector<LifecycleEvent> events;
-  dropped = 0;
+  std::uint64_t lost = 0;
 
-  auto push = [&](LifecycleEventKind kind, const Attestation& meta, const std::string& detail,
-                  const ObjectSideRef* subject, const PortRef* port, const PortRef* from_port,
-                  bool has_from) {
+  auto push = [&](LifecycleEventKind kind, const Attestation& meta, ObjectIncarnation incarnation,
+                  const std::string& detail, const ObjectSideRef* subject, const PortRef* port,
+                  const PortRef* from_port) {
     LifecycleEvent event;
     event.kind = kind;
     event.observed_at = meta.observed_at;
@@ -2021,7 +2363,7 @@ std::vector<LifecycleEvent> collect_history(const RegistryState& state,
     event.generation = meta.generation;
     event.evidence = meta.evidence;
     event.provenance = meta.provenance;
-    event.object_incarnation = detail::object_incarnation_of(state, object);
+    event.object_incarnation = incarnation;
     if (subject != nullptr) {
       event.side = subject->side;
     }
@@ -2031,106 +2373,100 @@ std::vector<LifecycleEvent> collect_history(const RegistryState& state,
     if (from_port != nullptr) {
       event.from_port = *from_port;
     }
-    event.has_from_port = has_from;
+    event.has_from_port = from_port != nullptr;
     event.detail = detail;
     events.push_back(std::move(event));
   };
 
+  const ObjectIncarnation current = detail::object_incarnation_of(state, object);
   const auto registrations = state.object_registrations.find(object);
   if (registrations != state.object_registrations.end()) {
     for (const auto& entry : registrations->second) {
-      push(LifecycleEventKind::Registered, entry.second.meta, "registered", nullptr, nullptr, nullptr, false);
+      push(LifecycleEventKind::Registered, entry.second.meta, current, "registered", nullptr, nullptr, nullptr);
       for (const Attestation& superseded : entry.second.superseded) {
-        push(LifecycleEventKind::Registered, superseded, "re-registered", nullptr, nullptr, nullptr, false);
+        push(LifecycleEventKind::Registered, superseded, current, "re-registered", nullptr, nullptr, nullptr);
       }
+      lost += entry.second.history_dropped;
     }
   }
 
-  const ObjectIncarnation current = detail::object_incarnation_of(state, object);
-  const Folded<ObjectRegistrationValue>* registration = winning_registration(state, object);
-  std::uint32_t side_count = 0;
-  if (registration != nullptr) {
-    side_count = static_cast<std::uint32_t>(registration->value.descriptor.sides.size());
-  }
-  for (const auto& entry : state.subject_records) {
-    if (!(entry.first.object == object)) {
-      continue;
+  // History is what was recorded, whether it still binds or not: a restart of
+  // the source and a replacement of the unit do not undo what happened before.
+  // A superseded record whose content is not known counts as dropped, because
+  // an event that only guesses what the record said would be false.
+  auto push_position = [&](const ObjectSideRef& subject, const Attestation& meta, const SubjectValue& value,
+                           const char* detail) {
+    if (!value.attached) {
+      push(LifecycleEventKind::Detached, meta, value.object_incarnation, detail, &subject, nullptr, nullptr);
+      return;
     }
-    for (const auto& owner : entry.second) {
-      if (detail::session_is_fenced(state, owner.first)) {
-        continue;
-      }
-      if (!(owner.second.value.object_incarnation == current)) {
-        continue;
-      }
-      if (owner.second.value.attached) {
-        const LifecycleEventKind kind =
-            owner.second.value.via_move ? LifecycleEventKind::Moved : LifecycleEventKind::Attached;
-        push(kind,
-             owner.second.meta,
-             owner.second.value.via_move ? "moved" : "attached",
-             &entry.first,
-             &owner.second.value.port,
-             &owner.second.value.move_from,
-             owner.second.value.via_move);
-        for (const Attestation& superseded : owner.second.superseded) {
-          push(kind, superseded, "superseded", &entry.first, &owner.second.value.port,
-               &owner.second.value.move_from, owner.second.value.via_move);
-        }
-      } else {
-        push(LifecycleEventKind::Detached,
-             owner.second.meta,
-             "detached",
-             &entry.first,
-             nullptr,
-             nullptr,
-             false);
-        for (const Attestation& superseded : owner.second.superseded) {
-          push(LifecycleEventKind::Detached, superseded, "superseded", &entry.first, nullptr, nullptr, false);
+    push(value.via_move ? LifecycleEventKind::Moved : LifecycleEventKind::Attached, meta, value.object_incarnation,
+         detail, &subject, &value.port, value.via_move ? &value.move_from : nullptr);
+  };
+  for (auto entry = state.subject_records.lower_bound(ObjectSideRef{object, SideIndex{0}});
+       entry != state.subject_records.end() && entry->first.object == object; ++entry) {
+    for (const auto& owner : entry->second) {
+      const SubjectValue& value = owner.second.value;
+      push_position(entry->first, owner.second.meta, value,
+                    !value.attached ? "detached" : (value.via_move ? "moved" : "attached"));
+      for (const auto& superseded : owner.second.superseded) {
+        if (superseded.value_known) {
+          push_position(entry->first, superseded, superseded.value, "superseded");
+        } else {
+          ++lost;
         }
       }
+      lost += owner.second.history_dropped;
     }
   }
-  (void)side_count;
 
+  auto push_lifecycle = [&](const Attestation& meta, const LifecycleValue& value) {
+    LifecycleEventKind kind = LifecycleEventKind::Released;
+    switch (value.action) {
+      case LifecycleAction::Present:
+        kind = LifecycleEventKind::Released;
+        break;
+      case LifecycleAction::Quarantined:
+        kind = LifecycleEventKind::Quarantined;
+        break;
+      case LifecycleAction::Removed:
+        kind = LifecycleEventKind::Removed;
+        break;
+      case LifecycleAction::Retired:
+        kind = LifecycleEventKind::Retired;
+        break;
+    }
+    push(kind, meta, value.object_incarnation, value.reason, nullptr, nullptr, nullptr);
+  };
   const auto lifecycle = state.lifecycle_records.find(object);
   if (lifecycle != state.lifecycle_records.end()) {
     for (const auto& entry : lifecycle->second) {
-      if (detail::session_is_fenced(state, entry.first)) {
-        continue;
+      push_lifecycle(entry.second.meta, entry.second.value);
+      for (const auto& superseded : entry.second.superseded) {
+        if (superseded.value_known) {
+          push_lifecycle(superseded, superseded.value);
+        } else {
+          ++lost;
+        }
       }
-      LifecycleEventKind kind = LifecycleEventKind::Released;
-      switch (entry.second.value.action) {
-        case LifecycleAction::Present:
-          kind = LifecycleEventKind::Released;
-          break;
-        case LifecycleAction::Quarantined:
-          kind = LifecycleEventKind::Quarantined;
-          break;
-        case LifecycleAction::Removed:
-          kind = LifecycleEventKind::Removed;
-          break;
-        case LifecycleAction::Retired:
-          kind = LifecycleEventKind::Retired;
-          break;
-      }
-      push(kind, entry.second.meta, entry.second.value.reason, nullptr, nullptr, nullptr, false);
+      lost += entry.second.history_dropped;
     }
   }
 
   const auto reincarnation = state.reincarnation_records.find(object);
   if (reincarnation != state.reincarnation_records.end()) {
     for (const auto& entry : reincarnation->second) {
-      if (detail::session_is_fenced(state, entry.first)) {
-        continue;
+      push(LifecycleEventKind::Reincarnated, entry.second.meta, entry.second.value.target,
+           entry.second.value.reason, nullptr, nullptr, nullptr);
+      for (const auto& superseded : entry.second.superseded) {
+        if (superseded.value_known) {
+          push(LifecycleEventKind::Reincarnated, superseded, superseded.value.target, superseded.value.reason,
+               nullptr, nullptr, nullptr);
+        } else {
+          ++lost;
+        }
       }
-      push(LifecycleEventKind::Reincarnated,
-           entry.second.meta,
-           entry.second.value.reason,
-           nullptr,
-           nullptr,
-           nullptr,
-           false);
+      lost += entry.second.history_dropped;
     }
   }
 
@@ -2150,19 +2486,19 @@ std::vector<LifecycleEvent> collect_history(const RegistryState& state,
     return left.evidence < right.evidence;
   });
   if (events.size() > max_events) {
-    dropped = static_cast<std::uint32_t>(events.size() - max_events);
-    events.erase(events.begin(), events.begin() + static_cast<std::ptrdiff_t>(dropped));
+    const std::size_t excess = events.size() - max_events;
+    lost += excess;
+    events.erase(events.begin(), events.begin() + static_cast<std::ptrdiff_t>(excess));
   }
-  (void)limits;
+  dropped = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(lost, std::numeric_limits<std::uint32_t>::max()));
   return events;
 }
 
 ObjectView derive_object_view(const RegistryState& state,
                               const Limits& limits,
                               const ObjectId& object,
-                              const QueryOptions& options,
-                              std::uint32_t history_per_key) {
-  (void)history_per_key;
+                              const QueryOptions& options) {
   ObjectView view;
   const Folded<ObjectRegistrationValue>* registration = winning_registration(state, object);
   if (registration == nullptr) {
@@ -2173,26 +2509,20 @@ ObjectView derive_object_view(const RegistryState& state,
   view.physical_label = registration->value.descriptor.physical_label;
   view.serial_like = registration->value.descriptor.serial_like;
   view.administrative_location = registration->value.descriptor.administrative_location;
-  view.capability = registration->value.descriptor.capability;
   view.incarnation = detail::object_incarnation_of(state, object);
 
   // A reincarnation at the current incarnation carries the replacement unit's
-  // serial-like identity.
+  // serial-like identity. Like the incarnation itself it outlives the session
+  // that reported it.
   const auto reincarnation = state.reincarnation_records.find(object);
   if (reincarnation != state.reincarnation_records.end()) {
     const Folded<ReincarnationValue>* chosen = nullptr;
-    SourceIncarnationKey chosen_key{};
     for (const auto& entry : reincarnation->second) {
-      if (detail::session_is_fenced(state, entry.first)) {
-        continue;
-      }
       if (!(entry.second.value.target == view.incarnation)) {
         continue;
       }
-      if (chosen == nullptr || chosen->meta.authority < entry.second.meta.authority ||
-          (chosen->meta.authority == entry.second.meta.authority && entry.first < chosen_key)) {
+      if (chosen == nullptr || chosen->meta.authority < entry.second.meta.authority) {
         chosen = &entry.second;
-        chosen_key = entry.first;
       }
     }
     if (chosen != nullptr && !chosen->value.serial_like.empty()) {
@@ -2200,65 +2530,40 @@ ObjectView derive_object_view(const RegistryState& state,
     }
   }
 
-  const auto capability = state.object_capability_records.find(object);
-  if (capability != state.object_capability_records.end()) {
-    const Folded<ObjectCapabilityValue>* chosen = nullptr;
-    SourceIncarnationKey chosen_key{};
-    bool differing = false;
-    Authority best{};
-    for (const auto& entry : capability->second) {
-      if (detail::session_is_fenced(state, entry.first)) {
-        continue;
-      }
-      if (chosen == nullptr || best < entry.second.meta.authority) {
-        best = entry.second.meta.authority;
-        chosen = &entry.second;
-        chosen_key = entry.first;
-        differing = false;
-      } else if (entry.second.meta.authority == best) {
-        if (!(entry.second.value.capability == chosen->value.capability)) {
-          differing = true;
-        }
-        if (entry.first < chosen_key) {
-          chosen = &entry.second;
-          chosen_key = entry.first;
-        }
-      }
+  auto report = [&view](ConflictReason reason, const char* detail, const std::vector<Attestation>& claims) {
+    ConflictNote note;
+    note.reason = reason;
+    note.detail = detail;
+    for (const Attestation& attestation : claims) {
+      note.claims.push_back(to_provenance(attestation));
     }
-    if (chosen != nullptr) {
-      view.capability = chosen->value.capability;
-      if (differing) {
-        ConflictNote note;
-        note.reason = ConflictReason::CapabilityConflict;
-        note.detail = "equal authority published different nominal capabilities for this object";
-        view.conflicts.push_back(std::move(note));
-      }
-    }
+    std::sort(note.claims.begin(), note.claims.end(), claim_order);
+    view.conflicts.push_back(std::move(note));
+  };
+
+  NominalCapabilityDerivation nominal = nominal_capability_of(state, object);
+  view.capability = std::move(nominal.capability);
+  if (!nominal.differing.empty()) {
+    report(ConflictReason::CapabilityConflict,
+           "equal authority published different nominal capabilities for this object", nominal.differing);
   }
 
   // Registration disagreements at equal authority are reported, never hidden.
   {
-    Authority best{};
-    bool have = false;
+    std::vector<Attestation> claims;
     bool differing = false;
     const auto all = state.object_registrations.find(object);
     if (all != state.object_registrations.end()) {
       for (const auto& entry : all->second) {
-        if (!have || best < entry.second.meta.authority) {
-          best = entry.second.meta.authority;
-          have = true;
-          differing = false;
-        } else if (entry.second.meta.authority == best &&
-                   !(entry.second.value.descriptor == registration->value.descriptor)) {
-          differing = true;
+        if (entry.second.meta.authority == registration->meta.authority) {
+          claims.push_back(entry.second.meta);
+          differing = differing || !(entry.second.value.descriptor == registration->value.descriptor);
         }
       }
     }
     if (differing) {
-      ConflictNote note;
-      note.reason = ConflictReason::CapabilityConflict;
-      note.detail = "equal authority registered different descriptors for this object";
-      view.conflicts.push_back(std::move(note));
+      report(ConflictReason::CapabilityConflict,
+             "equal authority registered different descriptors for this object", claims);
     }
   }
 
@@ -2266,98 +2571,91 @@ ObjectView derive_object_view(const RegistryState& state,
   bool has_detachment = false;
   bool any_lifetime = false;
   bool all_lifetime = true;
-  bool saw_side = false;
 
-  if (options.include_object_sides) {
-    const std::size_t side_count = registration->value.descriptor.sides.size();
-    for (std::size_t index = 0; index < side_count; ++index) {
-      ObjectSideRef reference;
-      reference.object = object;
-      reference.side = SideIndex{static_cast<std::uint32_t>(index)};
-      ObjectSideView side;
-      side.side = reference.side;
-      side.descriptor = side_descriptor_of(state, object, reference.side);
-      const SubjectDerivation derivation = derive_subject(state, reference, options.validation_policy);
-      side.state = derivation.state;
-      side.validation = derivation.validation;
-      if (derivation.has_records) {
-        saw_side = true;
-        any_lifetime = any_lifetime || derivation.validation != ValidationState::Unvalidated;
-        all_lifetime = all_lifetime && derivation.validation == ValidationState::Validated;
-      }
-      if (derivation.state == PortAttachmentState::Attached ||
-          derivation.state == PortAttachmentState::Conflicting) {
-        has_attachment = true;
-      }
-      if (derivation.state == PortAttachmentState::Empty) {
-        has_detachment = true;
-      }
-      for (std::size_t port_index = 0; port_index < derivation.ports.size(); ++port_index) {
-        AttachmentEdge edge;
-        edge.subject = reference;
-        edge.port = derivation.ports[port_index];
-        edge.slot = port_index < derivation.slots.size() ? derivation.slots[port_index] : AttachmentSlot{};
-        edge.authority = derivation.authority;
-        edge.validation = derivation.validation;
-        edge.object_incarnation = derivation.incarnation;
-        edge.conflicting = derivation.state == PortAttachmentState::Conflicting;
-        for (const Attestation& attestation : derivation.top) {
-          edge.claims.push_back(to_provenance(attestation));
-        }
-        std::sort(edge.claims.begin(), edge.claims.end(), claim_order);
-        const PortCapability capability_of_port = port_capability_of(state, edge.port);
-        edge.connector_compatible = connector_compatible(side.descriptor, capability_of_port);
-        edge.media_compatible = media_compatible(side.descriptor, capability_of_port);
-        side.edges.push_back(std::move(edge));
-      }
-      if (derivation.state == PortAttachmentState::Conflicting && derivation.ports.size() > 1) {
-        ConflictNote note;
-        note.reason = ConflictReason::ObjectSideDoubleBooked;
-        note.subject = reference;
-        note.detail = "the object side is claimed at more than one port at the same authority";
-        for (const Attestation& attestation : derivation.top) {
-          note.claims.push_back(to_provenance(attestation));
-        }
-        std::sort(note.claims.begin(), note.claims.end(), claim_order);
-        side.conflicts.push_back(std::move(note));
-      }
-      view.sides.push_back(std::move(side));
+  const std::size_t side_count = registration->value.descriptor.sides.size();
+  for (std::size_t index = 0; index < side_count; ++index) {
+    ObjectSideRef reference;
+    reference.object = object;
+    reference.side = SideIndex{static_cast<std::uint32_t>(index)};
+    const SubjectDerivation derivation = derive_subject(state, reference, options.validation_policy);
+    if (derivation.has_records) {
+      any_lifetime = any_lifetime || derivation.validation != ValidationState::Unvalidated;
+      all_lifetime = all_lifetime && derivation.validation == ValidationState::Validated;
     }
-  } else {
-    const std::size_t side_count = registration->value.descriptor.sides.size();
-    for (std::size_t index = 0; index < side_count; ++index) {
-      ObjectSideRef reference;
-      reference.object = object;
-      reference.side = SideIndex{static_cast<std::uint32_t>(index)};
-      const SubjectDerivation derivation = derive_subject(state, reference, options.validation_policy);
-      if (derivation.state == PortAttachmentState::Attached ||
-          derivation.state == PortAttachmentState::Conflicting) {
-        has_attachment = true;
-      }
-      if (derivation.state == PortAttachmentState::Empty) {
-        has_detachment = true;
-      }
+    if (derivation.state == PortAttachmentState::Attached ||
+        derivation.state == PortAttachmentState::Conflicting) {
+      has_attachment = true;
     }
+    if (derivation.state == PortAttachmentState::Empty) {
+      has_detachment = true;
+    }
+    if (!options.include_object_sides) {
+      continue;
+    }
+
+    ObjectSideView side;
+    side.side = reference.side;
+    side.descriptor = side_descriptor_of(state, object, reference.side);
+    side.state = derivation.state;
+    side.validation = derivation.validation;
+    const ObjectSideDescriptor effective = effective_side_of(state, reference);
+    for (std::size_t port_index = 0; port_index < derivation.ports.size(); ++port_index) {
+      AttachmentEdge edge;
+      edge.subject = reference;
+      edge.port = derivation.ports[port_index];
+      edge.slot = derivation.slots[port_index];
+      edge.authority = derivation.authority;
+      edge.object_incarnation = derivation.incarnation;
+      edge.conflicting = derivation.state == PortAttachmentState::Conflicting;
+      bool edge_any = false;
+      bool edge_all = true;
+      for (const Attestation& attestation : derivation.port_claims[port_index]) {
+        edge.claims.push_back(to_provenance(attestation));
+        edge_any = edge_any || attestation.asserted_in_lifetime;
+        edge_all = edge_all && attestation.asserted_in_lifetime;
+      }
+      edge.validation = combine_validation(edge_any, edge_all);
+      std::sort(edge.claims.begin(), edge.claims.end(), claim_order);
+      edge.overridden_total = static_cast<std::uint32_t>(derivation.overridden.size());
+      for (const Attestation& attestation : derivation.overridden) {
+        if (edge.overridden.size() >= limits.max_overridden_reported) {
+          break;
+        }
+        edge.overridden.push_back(to_provenance(attestation));
+      }
+      std::sort(edge.overridden.begin(), edge.overridden.end(), claim_order);
+      const PortCapability capability_of_port = port_capability_of(state, edge.port);
+      edge.connector_compatible = connector_compatible(effective, capability_of_port);
+      edge.media_compatible = media_compatible(effective, capability_of_port);
+      side.edges.push_back(std::move(edge));
+    }
+    if (derivation.state == PortAttachmentState::Conflicting) {
+      const bool elsewhere = derivation.ports.size() > 1;
+      ConflictNote note;
+      note.reason = elsewhere ? ConflictReason::ObjectSideDoubleBooked : ConflictReason::EmptyAndOccupied;
+      note.subject = reference;
+      note.detail = elsewhere ? "the object side is claimed at more than one port at the same authority"
+                              : "equal authority asserts both that the object side is attached and that it is not";
+      for (const Attestation& attestation : derivation.top) {
+        note.claims.push_back(to_provenance(attestation));
+      }
+      std::sort(note.claims.begin(), note.claims.end(), claim_order);
+      side.conflicts.push_back(std::move(note));
+    }
+    view.sides.push_back(std::move(side));
   }
-  (void)saw_side;
 
   const LifecycleDerivation lifecycle =
       derive_lifecycle(state, object, has_attachment, has_detachment);
   view.lifecycle = lifecycle.state;
   if (lifecycle.conflicting) {
-    ConflictNote note;
-    note.reason = ConflictReason::LifecycleConflict;
-    note.detail = "equal authority asserts incompatible lifecycle states";
-    for (const Attestation& attestation : lifecycle.citations) {
-      note.claims.push_back(to_provenance(attestation));
-    }
-    std::sort(note.claims.begin(), note.claims.end(), claim_order);
-    view.conflicts.push_back(std::move(note));
+    report(ConflictReason::LifecycleConflict, "equal authority asserts incompatible lifecycle states",
+           lifecycle.citations);
   }
-  view.validation = combine_validation(any_lifetime, all_lifetime);
 
+  view.validation = combine_validation(any_lifetime, all_lifetime);
   if (options.include_history) {
-    view.history = collect_history(state, object, limits, limits.max_history_events, view.history_dropped);
+    view.history = collect_history(state, object, limits.max_history_events, view.history_dropped);
   }
   return view;
 }
@@ -2412,7 +2710,7 @@ GraphSummary summarize(const std::vector<PortView>& ports,
         ++summary.objects_retired;
         break;
       case LifecycleState::Conflicting:
-        ++summary.conflicts;
+        // The conflict itself is one of the notes counted below.
         break;
     }
     summary.conflicts += object.conflicts.size();
@@ -2422,9 +2720,18 @@ GraphSummary summarize(const std::vector<PortView>& ports,
   return summary;
 }
 
+/// True when a claim about a physical unit can never bind again: its source
+/// incarnation was replaced, or the unit was.
+bool claim_is_fenced(const RegistryState& state,
+                     const SourceIncarnationKey& owner,
+                     const ObjectId& object,
+                     ObjectIncarnation incarnation) {
+  return detail::session_is_fenced(state, owner) ||
+         (detail::object_exists(state, object) && incarnation < detail::object_incarnation_of(state, object));
+}
+
 std::uint64_t count_fenced_claims(const RegistryState& state) {
   std::uint64_t total = 0;
-
   // Capability publications are dynamic claims and are fenced with their
   // source incarnation. Registrations are catalogue facts and are not.
   auto count_by_session = [&total, &state](const auto& groups) {
@@ -2440,32 +2747,23 @@ std::uint64_t count_fenced_claims(const RegistryState& state) {
   count_by_session(state.port_capability_records);
 
   for (const auto& entry : state.subject_records) {
-    const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first.object);
     for (const auto& owner : entry.second) {
-      if (detail::session_is_fenced(state, owner.first) ||
-          (detail::object_exists(state, entry.first.object) &&
-           !(owner.second.value.object_incarnation == current))) {
+      if (claim_is_fenced(state, owner.first, entry.first.object, owner.second.value.object_incarnation)) {
         total += 1 + owner.second.superseded.size();
       }
     }
   }
   for (const auto& entry : state.port_records) {
     for (const auto& owner : entry.second) {
-      const ObjectId object = owner.second.value.subject.object;
-      const bool incarnation_fenced =
-          detail::object_exists(state, object) &&
-          !(owner.second.value.object_incarnation == detail::object_incarnation_of(state, object));
-      if (detail::session_is_fenced(state, owner.first.owner) || incarnation_fenced) {
+      if (claim_is_fenced(state, owner.first.owner, owner.second.value.subject.object,
+                          owner.second.value.object_incarnation)) {
         total += 1 + owner.second.superseded.size();
       }
     }
   }
   for (const auto& entry : state.lifecycle_records) {
-    const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first);
     for (const auto& owner : entry.second) {
-      if (detail::session_is_fenced(state, owner.first) ||
-          (detail::object_exists(state, entry.first) &&
-           !(owner.second.value.object_incarnation == current))) {
+      if (claim_is_fenced(state, owner.first, entry.first, owner.second.value.object_incarnation)) {
         total += 1 + owner.second.superseded.size();
       }
     }
@@ -2473,20 +2771,17 @@ std::uint64_t count_fenced_claims(const RegistryState& state) {
   return total;
 }
 
-/// Counts records whose reference does not exist yet.
+/// Counts records whose reference does not exist yet. A fenced record never
+/// becomes effective, so it is not waiting for anything.
 std::uint64_t count_pending_claims(const RegistryState& state) {
   std::uint64_t total = 0;
   for (const auto& entry : state.subject_records) {
-    if (!detail::object_exists(state, entry.first.object)) {
-      total += entry.second.size();
-      continue;
-    }
+    const bool missing = !side_exists(state, entry.first);
     const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first.object);
     for (const auto& owner : entry.second) {
-      if (detail::session_is_fenced(state, owner.first)) {
-        continue;
-      }
-      if (owner.second.value.object_incarnation > current) {
+      const ObjectIncarnation incarnation = owner.second.value.object_incarnation;
+      if (!claim_is_fenced(state, owner.first, entry.first.object, incarnation) &&
+          (missing || incarnation > current)) {
         ++total;
       }
     }
@@ -2494,42 +2789,44 @@ std::uint64_t count_pending_claims(const RegistryState& state) {
   for (const auto& entry : state.port_records) {
     const bool port_missing = !detail::port_exists(state, entry.first);
     for (const auto& owner : entry.second) {
-      if (port_missing) {
-        ++total;
-        continue;
-      }
-      const ObjectId object = owner.second.value.subject.object;
-      if (!detail::object_exists(state, object)) {
-        ++total;
-        continue;
-      }
-      if (owner.second.value.object_incarnation > detail::object_incarnation_of(state, object)) {
+      const PortValue& value = owner.second.value;
+      if (!claim_is_fenced(state, owner.first.owner, value.subject.object, value.object_incarnation) &&
+          (port_missing || !side_exists(state, value.subject) ||
+           value.object_incarnation > detail::object_incarnation_of(state, value.subject.object))) {
         ++total;
       }
     }
   }
   for (const auto& entry : state.lifecycle_records) {
-    if (!detail::object_exists(state, entry.first)) {
-      total += entry.second.size();
+    const bool missing = !detail::object_exists(state, entry.first);
+    const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first);
+    for (const auto& owner : entry.second) {
+      const ObjectIncarnation incarnation = owner.second.value.object_incarnation;
+      if (!claim_is_fenced(state, owner.first, entry.first, incarnation) && (missing || incarnation > current)) {
+        ++total;
+      }
     }
   }
-  for (const auto& entry : state.reincarnation_records) {
-    if (!detail::object_exists(state, entry.first)) {
-      total += entry.second.size();
+  auto count_waiting = [&total, &state](const auto& groups, auto registered) {
+    for (const auto& entry : groups) {
+      if (registered(entry.first)) {
+        continue;
+      }
+      for (const auto& owner : entry.second) {
+        if (!detail::session_is_fenced(state, owner.first)) {
+          ++total;
+        }
+      }
     }
-  }
-  for (const auto& entry : state.object_capability_records) {
-    if (!detail::object_exists(state, entry.first)) {
-      total += entry.second.size();
-    }
-  }
-  for (const auto& entry : state.port_capability_records) {
-    if (!detail::port_exists(state, entry.first)) {
-      total += entry.second.size();
-    }
-  }
+  };
+  auto object_registered = [&state](const ObjectId& object) { return detail::object_exists(state, object); };
+  count_waiting(state.reincarnation_records, object_registered);
+  count_waiting(state.object_capability_records, object_registered);
+  count_waiting(state.port_capability_records,
+                [&state](const PortRef& port) { return detail::port_exists(state, port); });
   return total;
 }
+
 
 } // namespace
 
@@ -2557,6 +2854,69 @@ void apply_session_open(RegistryState& state,
   if (session.opened_at.unix_nanos == 0) {
     session.opened_at = opened_at;
   }
+  session.authority = descriptor.authority;
+  session.authority_known = true;
+}
+
+/// The state image, followed by the authority of every replaced incarnation:
+/// the image holds only the descriptor of the newest one. Nothing follows the
+/// image when there is none to name.
+void encode_store_image(Encoder& out, const RegistryState& state, const Limits& limits) {
+  detail::encode_state(out, state, limits);
+  std::vector<std::pair<SourceIncarnationKey, Authority>> replaced;
+  for (const auto& entry : state.sessions) {
+    if (entry.second.authority_known && detail::session_is_fenced(state, entry.first)) {
+      replaced.emplace_back(entry.first, entry.second.authority);
+    }
+  }
+  if (replaced.empty()) {
+    return;
+  }
+  out.u32(static_cast<std::uint32_t>(replaced.size()));
+  for (const auto& entry : replaced) {
+    out.id128(entry.first.source.value());
+    out.u64(entry.first.incarnation.value);
+    out.u8(static_cast<std::uint8_t>(entry.second.authority_class));
+    out.u32(entry.second.rank);
+  }
+}
+
+bool decode_store_image(Decoder& in, const Limits& limits, RegistryState& out) {
+  if (!detail::decode_state(in, limits, out)) {
+    return false;
+  }
+  for (const auto& entry : out.sources) {
+    const auto session =
+        out.sessions.find(SourceIncarnationKey{entry.first, entry.second.descriptor_incarnation});
+    if (entry.second.described && session != out.sessions.end()) {
+      session->second.authority = entry.second.descriptor.authority;
+      session->second.authority_known = true;
+    }
+  }
+  if (in.done()) {
+    return true; // Nothing was replaced, or the image is of an older version.
+  }
+  std::uint32_t count = 0;
+  if (!in.u32(count)) {
+    return false;
+  }
+  for (std::uint32_t index = 0; index < count; ++index) {
+    SourceIncarnationKey key;
+    std::uint8_t authority_class = 0;
+    std::uint32_t rank = 0;
+    if (!in.id128(key.source) || !in.u64(key.incarnation.value) || !in.u8(authority_class) || !in.u32(rank) ||
+        authority_class > static_cast<std::uint8_t>(AuthorityClass::Authoritative)) {
+      return false;
+    }
+    const auto session = out.sessions.find(key);
+    if (session == out.sessions.end()) {
+      return false;
+    }
+    session->second.authority.authority_class = static_cast<AuthorityClass>(authority_class);
+    session->second.authority.rank = rank;
+    session->second.authority_known = true;
+  }
+  return in.done();
 }
 
 std::uint64_t count_claims_before(const RegistryState& state, const SourceId& source, Incarnation incarnation) {
@@ -2585,14 +2945,14 @@ std::uint64_t count_claims_before(const RegistryState& state, const SourceId& so
   return total;
 }
 
-std::uint64_t count_session_claims(const RegistryState& state, const SourceIncarnationKey& key) {
-  std::uint64_t total = 0;
+/// Claims recorded under every source incarnation, in one pass over the
+/// records rather than one pass per session.
+std::map<SourceIncarnationKey, std::uint64_t> claims_by_session(const RegistryState& state) {
+  std::map<SourceIncarnationKey, std::uint64_t> totals;
   auto scan = [&](const auto& groups) {
     for (const auto& group : groups) {
       for (const auto& owner : group.second) {
-        if (owner.first == key) {
-          total += 1 + owner.second.superseded.size();
-        }
+        totals[owner.first] += 1 + owner.second.superseded.size();
       }
     }
   };
@@ -2603,12 +2963,15 @@ std::uint64_t count_session_claims(const RegistryState& state, const SourceIncar
   scan(state.port_capability_records);
   for (const auto& port : state.port_records) {
     for (const auto& owner : port.second) {
-      if (owner.first.owner == key) {
-        total += 1 + owner.second.superseded.size();
-      }
+      totals[owner.first.owner] += 1 + owner.second.superseded.size();
     }
   }
-  return total;
+  return totals;
+}
+
+std::uint64_t claims_of(const std::map<SourceIncarnationKey, std::uint64_t>& totals, const SourceIncarnationKey& key) {
+  const auto found = totals.find(key);
+  return found == totals.end() ? 0 : found->second;
 }
 
 /// Claims fenced by a replacement, grouped by object. One pass over the
@@ -2627,7 +2990,7 @@ std::map<ObjectId, std::uint64_t> fenced_claims_by_object(const RegistryState& s
     const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first.object);
     std::uint64_t count = 0;
     for (const auto& owner : entry.second) {
-      if (!(owner.second.value.object_incarnation == current)) {
+      if (owner.second.value.object_incarnation < current) {
         count += 1 + owner.second.superseded.size();
       }
     }
@@ -2636,7 +2999,7 @@ std::map<ObjectId, std::uint64_t> fenced_claims_by_object(const RegistryState& s
   for (const auto& entry : state.port_records) {
     for (const auto& owner : entry.second) {
       const ObjectId object = owner.second.value.subject.object;
-      if (owner.second.value.object_incarnation == detail::object_incarnation_of(state, object)) {
+      if (!(owner.second.value.object_incarnation < detail::object_incarnation_of(state, object))) {
         continue;
       }
       add(object, 1 + owner.second.superseded.size());
@@ -2646,7 +3009,7 @@ std::map<ObjectId, std::uint64_t> fenced_claims_by_object(const RegistryState& s
     const ObjectIncarnation current = detail::object_incarnation_of(state, entry.first);
     std::uint64_t count = 0;
     for (const auto& owner : entry.second) {
-      if (!(owner.second.value.object_incarnation == current)) {
+      if (owner.second.value.object_incarnation < current) {
         count += 1 + owner.second.superseded.size();
       }
     }
@@ -2696,7 +3059,7 @@ SnapshotConflict to_snapshot_conflict(const ConflictNote& note) {
   return out;
 }
 
-TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits) {
+Outcome<TopologySnapshot> build_snapshot(const RegistryState& state, const Limits& limits) {
   TopologySnapshot snapshot;
   snapshot.format_version = kSnapshotFormatVersion;
   snapshot.registry = state.id;
@@ -2709,7 +3072,7 @@ TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits
   std::vector<ObjectView> objects;
   objects.reserve(state.object_registrations.size());
   for (const auto& entry : state.object_registrations) {
-    objects.push_back(derive_object_view(state, limits, entry.first, options, 0));
+    objects.push_back(derive_object_view(state, limits, entry.first, options));
   }
   std::vector<PortView> ports;
   ports.reserve(state.port_records.size());
@@ -2755,7 +3118,7 @@ TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits
     endpoint.kind = registration->value.descriptor.kind;
     endpoint.name = registration->value.descriptor.name;
     endpoint.administrative_location = registration->value.descriptor.administrative_location;
-    endpoint.port_count = registration->value.descriptor.port_count;
+    endpoint.port_count = detail::endpoint_port_count(state, entry.first);
     endpoint.default_port_capability = registration->value.descriptor.default_port_capability;
     snapshot.endpoints.push_back(std::move(endpoint));
   }
@@ -2774,6 +3137,7 @@ TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits
     snapshot.ports.push_back(std::move(port));
   }
 
+  const std::map<SourceIncarnationKey, std::uint64_t> session_claims = claims_by_session(state);
   for (const auto& entry : state.sessions) {
     if (!detail::session_is_fenced(state, entry.first)) {
       continue;
@@ -2783,7 +3147,7 @@ TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits
     fenced.source = entry.first.source;
     fenced.incarnation = entry.first.incarnation;
     fenced.fenced_by = source == state.sources.end() ? Incarnation{} : source->second.current_incarnation;
-    fenced.claims = count_session_claims(state, entry.first);
+    fenced.claims = claims_of(session_claims, entry.first);
     snapshot.fenced_sessions.push_back(fenced);
   }
 
@@ -2805,10 +3169,20 @@ TopologySnapshot build_snapshot(const RegistryState& state, const Limits& limits
   // here; the envelope carries the validation counts instead.
   snapshot.summary.edges_unvalidated = 0;
 
-  Encoder encoder;
-  detail::encode_provenance_image(encoder, state, limits);
-  const std::span<const std::byte> image = encoder.view();
-  snapshot.provenance_digest = sha256(image);
+  for (const std::size_t entries : {snapshot.objects.size(), snapshot.endpoints.size(), snapshot.ports.size(),
+                                    snapshot.fenced_sessions.size(), snapshot.fenced_objects.size()}) {
+    if (entries > limits.max_snapshot_entries) {
+      return make_error<TopologySnapshot>(ErrorCode::CapacityExceeded,
+                                          "the graph has more entries than one snapshot may encode");
+    }
+  }
+
+  Sha256 provenance;
+  if (!detail::hash_provenance_image(provenance, state, limits)) {
+    return make_error<TopologySnapshot>(ErrorCode::CapacityExceeded,
+                                        "the accepted evidence could not be encoded for its digest");
+  }
+  snapshot.provenance_digest = provenance.finish();
   return snapshot;
 }
 
@@ -2878,6 +3252,113 @@ RegistryStats build_stats(const RegistryState& state,
   }
   stats.recovery = recovery;
   return stats;
+}
+
+EndpointView build_endpoint_view(const RegistryState& state,
+                                 const Limits& limits,
+                                 const EndpointId& endpoint,
+                                 const EndpointDescriptor& descriptor,
+                                 bool include_ports,
+                                 ValidationPolicy policy) {
+  EndpointView view;
+  view.id = endpoint;
+  view.kind = descriptor.kind;
+  view.name = descriptor.name;
+  view.administrative_location = descriptor.administrative_location;
+  // The count every port reference is checked against.
+  view.port_count = detail::endpoint_port_count(state, endpoint);
+  view.default_port_capability = descriptor.default_port_capability;
+  if (include_ports) {
+    for (std::uint32_t index = 0; index < view.port_count; ++index) {
+      PortRef port;
+      port.endpoint = endpoint;
+      port.index = PortIndex{index};
+      view.ports.push_back(derive_port_view(state, limits, port, policy));
+    }
+  }
+  return view;
+}
+
+/// The evidence records that wait for an object, an object side or a port to
+/// be registered, one entry per record.
+std::vector<PendingReferenceView> collect_pending_references(const RegistryState& state, std::size_t bound) {
+  std::vector<PendingReferenceView> result;
+  std::set<std::pair<SourceIncarnationKey, EvidenceId>> seen;
+  auto add = [&](EvidenceKind kind, const Attestation& meta, const char* reason) {
+    if (result.size() >= bound || detail::session_is_fenced(state, meta.owner) ||
+        !seen.emplace(meta.owner, meta.evidence).second) {
+      return;
+    }
+    PendingReferenceView pending;
+    pending.evidence = meta.evidence;
+    pending.kind = kind;
+    pending.source = meta.owner.source;
+    pending.incarnation = meta.owner.incarnation;
+    pending.generation = meta.generation;
+    pending.detail = reason;
+    result.push_back(std::move(pending));
+  };
+  auto kind_of_subject = [](const SubjectValue& value) {
+    if (value.via_move) {
+      return EvidenceKind::Move;
+    }
+    return value.attached ? EvidenceKind::Attach : EvidenceKind::Detach;
+  };
+
+  for (const auto& entry : state.port_records) {
+    const bool port_missing = !detail::port_exists(state, entry.first);
+    for (const auto& record : entry.second) {
+      const PortValue& value = record.second.value;
+      const bool object_missing = !detail::object_exists(state, value.subject.object);
+      const bool side_missing = !side_exists(state, value.subject);
+      if (!port_missing && !side_missing) {
+        continue;
+      }
+      EvidenceKind kind = value.empty ? EvidenceKind::Detach : EvidenceKind::Attach;
+      const auto subject = state.subject_records.find(value.subject);
+      if (subject != state.subject_records.end()) {
+        const auto owner = subject->second.find(record.first.owner);
+        if (owner != subject->second.end() && owner->second.meta.evidence == record.second.meta.evidence) {
+          kind = kind_of_subject(owner->second.value);
+        }
+      }
+      add(kind, record.second.meta,
+          object_missing ? "the attached object is not registered yet"
+                         : (side_missing ? "the object has no such side" : "the port is not registered yet"));
+    }
+  }
+  for (const auto& entry : state.subject_records) {
+    if (side_exists(state, entry.first)) {
+      continue;
+    }
+    const bool object_missing = !detail::object_exists(state, entry.first.object);
+    for (const auto& record : entry.second) {
+      add(kind_of_subject(record.second.value), record.second.meta,
+          object_missing ? "the object is not registered yet" : "the object has no such side");
+    }
+  }
+  auto add_object_group = [&](const auto& groups, EvidenceKind kind) {
+    for (const auto& entry : groups) {
+      if (detail::object_exists(state, entry.first)) {
+        continue;
+      }
+      for (const auto& record : entry.second) {
+        add(kind, record.second.meta, "the object is not registered yet");
+      }
+    }
+  };
+  add_object_group(state.lifecycle_records, EvidenceKind::SetLifecycle);
+  add_object_group(state.reincarnation_records, EvidenceKind::ReincarnateObject);
+  add_object_group(state.object_capability_records, EvidenceKind::PublishObjectCapability);
+  for (const auto& entry : state.port_capability_records) {
+    if (detail::port_exists(state, entry.first)) {
+      continue;
+    }
+    for (const auto& record : entry.second) {
+      add(EvidenceKind::PublishPortCapability, record.second.meta, "the port is not registered yet");
+    }
+  }
+  return result;
 }
 
 std::vector<PortView> collect_ports_by_state(const RegistryState& state,
@@ -2960,19 +3441,22 @@ Outcome<std::unique_ptr<Registry>> Registry::Open(const RegistryOptions& options
     registry->impl_->store = std::move(store).value();
 
     bool replay_failed = false;
+    bool image_loaded = false;
     std::string replay_error;
+    registry->impl_->replaying = true;
     Outcome<void> replayed = registry->impl_->store->VisitRecords(
         [&](RecordKind kind, std::span<const std::byte> payload) -> bool {
           if (kind == RecordKind::StateSnapshot) {
             Decoder decoder(payload);
             RegistryState loaded;
-            if (!detail::decode_state(decoder, options.limits, loaded) || !decoder.done()) {
+            if (!decode_store_image(decoder, options.limits, loaded)) {
               replay_failed = true;
               replay_error = "the compacted state image could not be decoded";
               return false;
             }
             registry->impl_->state = std::move(loaded);
             registry->impl_->label_index_valid = false;
+            image_loaded = true;
             return true;
           }
           if (kind == RecordKind::SessionOpen) {
@@ -3028,6 +3512,7 @@ Outcome<std::unique_ptr<Registry>> Registry::Open(const RegistryOptions& options
           replay_error = "the store contains a record kind this version does not understand";
           return false;
         });
+    registry->impl_->replaying = false;
     if (replay_failed) {
       registry->impl_->store->Close();
       registry->impl_->store.reset();
@@ -3054,19 +3539,26 @@ Outcome<std::unique_ptr<Registry>> Registry::Open(const RegistryOptions& options
     if (registry->impl_->state.id.is_nil()) {
       registry->impl_->state.id = options.id.is_nil() ? RegistryId(detail::random_id128()) : options.id;
     }
-    if (report.created) {
+    // The identity is durable only inside an image. A store whose first run
+    // ended before its image was written gets it now. When it already holds
+    // records and they do not fit one image, it still opens.
+    if (!image_loaded) {
       Encoder encoder;
       RegistryState bootstrap = registry->impl_->state;
       detail::clear_volatile(bootstrap);
-      detail::encode_state(encoder, bootstrap, options.limits);
-      if (!encoder.ok()) {
+      encode_store_image(encoder, bootstrap, options.limits);
+      const bool has_records = report.records_loaded != 0;
+      if (!encoder.ok() && !has_records) {
         return make_error<std::unique_ptr<Registry>>(ErrorCode::Internal,
                                                      "the initial state image could not be encoded");
       }
-      Outcome<void> written =
-          registry->impl_->store->Append(RecordKind::StateSnapshot, encoder.view());
-      if (!written.has_value()) {
-        return make_error<std::unique_ptr<Registry>>(written.error());
+      if (encoder.ok()) {
+        Outcome<void> written =
+            registry->impl_->store->Append(RecordKind::StateSnapshot, encoder.view());
+        if (!written.has_value() &&
+            !(has_records && written.error().code() == ErrorCode::CapacityExceeded)) {
+          return make_error<std::unique_ptr<Registry>>(written.error());
+        }
       }
     }
   } else if (registry->impl_->state.id.is_nil()) {
@@ -3162,11 +3654,12 @@ Outcome<OpenSessionResult> Registry::OpenSession(const SourceDescriptor& descrip
   // durable storage that has just reconnected.
   const bool was_live = existing_session != impl_->state.sessions.end() && existing_session->second.live;
 
+  const Timestamp opened_at = now_timestamp();
   if (impl_->store) {
     Encoder encoder;
     encode_source_descriptor(encoder, descriptor, impl_->limits);
     encoder.u64(incarnation.value);
-    encoder.i64(now_timestamp().unix_nanos);
+    encoder.i64(opened_at.unix_nanos);
     if (!encoder.ok()) {
       result.disposition = OpenSessionResult::Disposition::RefusedInvalid;
       result.detail = "the session record could not be encoded";
@@ -3183,7 +3676,7 @@ Outcome<OpenSessionResult> Registry::OpenSession(const SourceDescriptor& descrip
   if (incarnation > previous) {
     result.fenced_claims = count_claims_before(impl_->state, descriptor.id, incarnation);
   }
-  apply_session_open(impl_->state, descriptor, incarnation, now_timestamp());
+  apply_session_open(impl_->state, descriptor, incarnation, opened_at);
   impl_->state.sessions[key].live = true;
   impl_->state.sessions[key].closed = false;
   impl_->state.sources[descriptor.id].current_incarnation =
@@ -3272,9 +3765,31 @@ std::vector<IngestResult> Registry::IngestBatch(std::span<const Evidence> eviden
   std::unique_lock lock(impl_->mutex);
   const std::size_t take = std::min<std::size_t>(evidence.size(), impl_->limits.max_evidence_batch);
   std::vector<IngestResult> results;
-  results.reserve(take);
+  results.reserve(evidence.size());
   for (std::size_t index = 0; index < take; ++index) {
     results.push_back(impl_->ingest_locked(evidence[index], now_timestamp(), true, true));
+  }
+  // Every record gets an answer, the ones beyond the bound a refusal.
+  for (std::size_t index = take; index < evidence.size(); ++index) {
+    const EvidenceHeader& header = evidence[index].header;
+    IngestResult result;
+    result.evidence = header.id;
+    result.kind = kind_of(evidence[index]);
+    result.received_at = now_timestamp();
+    if (impl_->closed) {
+      result.disposition = IngestDisposition::RefusedClosed;
+      result.detail = "the registry is stopping and no longer accepts work";
+    } else {
+      result.disposition = IngestDisposition::RefusedCapacity;
+      result.detail = "the batch exceeds the configured number of records";
+      const auto session = impl_->state.sessions.find(SourceIncarnationKey{header.source, header.incarnation});
+      if (session != impl_->state.sessions.end()) {
+        ++session->second.refused;
+        result.high_water = session->second.high_water;
+      }
+      impl_->note_refusal(result, header);
+    }
+    results.push_back(std::move(result));
   }
   return results;
 }
@@ -3303,22 +3818,8 @@ Outcome<EndpointView> Registry::QueryEndpoint(EndpointId endpoint, bool include_
   if (registration == nullptr) {
     return make_error<EndpointView>(ErrorCode::NotFound, "the endpoint is not registered");
   }
-  EndpointView view;
-  view.id = endpoint;
-  view.kind = registration->value.descriptor.kind;
-  view.name = registration->value.descriptor.name;
-  view.administrative_location = registration->value.descriptor.administrative_location;
-  view.port_count = registration->value.descriptor.port_count;
-  view.default_port_capability = registration->value.descriptor.default_port_capability;
-  if (include_ports) {
-    for (std::uint32_t index = 0; index < view.port_count; ++index) {
-      PortRef port;
-      port.endpoint = endpoint;
-      port.index = PortIndex{index};
-      view.ports.push_back(derive_port_view(impl_->state, impl_->limits, port, policy));
-    }
-  }
-  return view;
+  return build_endpoint_view(impl_->state, impl_->limits, endpoint, registration->value.descriptor, include_ports,
+                             policy);
 }
 
 Outcome<ObjectView> Registry::QueryObject(ObjectId object, const QueryOptions& options) const {
@@ -3329,12 +3830,18 @@ Outcome<ObjectView> Registry::QueryObject(ObjectId object, const QueryOptions& o
   if (!detail::object_exists(impl_->state, object)) {
     return make_error<ObjectView>(ErrorCode::NotFound, "the object is not registered");
   }
-  return derive_object_view(impl_->state, impl_->limits, object, options, impl_->history_per_key);
+  return derive_object_view(impl_->state, impl_->limits, object, options);
 }
 
 Outcome<TopologyView> Registry::QueryTopology(const QueryOptions& options) const {
   std::shared_lock lock(impl_->mutex);
   TopologyView view;
+  // A graph that does not fit is refused: a shortened answer would look whole.
+  auto too_large = [this](std::size_t entries) { return entries > impl_->limits.max_snapshot_entries; };
+  auto refuse = [] {
+    return make_error<TopologyView>(ErrorCode::CapacityExceeded,
+                                    "the graph has more entries than one answer may carry; narrow the query");
+  };
   view.registry = impl_->state.id;
   view.validation_policy = options.validation_policy;
 
@@ -3343,22 +3850,26 @@ Outcome<TopologyView> Registry::QueryTopology(const QueryOptions& options) const
       continue;
     }
     view.objects.push_back(
-        derive_object_view(impl_->state, impl_->limits, entry.first, options, impl_->history_per_key));
-    if (view.objects.size() >= impl_->limits.max_snapshot_entries) {
-      break;
+        derive_object_view(impl_->state, impl_->limits, entry.first, options));
+    if (too_large(view.objects.size())) {
+      return refuse();
     }
   }
   for (const auto& entry : impl_->state.endpoint_registrations) {
     if (!options.endpoint.is_nil() && !(options.endpoint == entry.first)) {
       continue;
     }
-    Outcome<EndpointView> endpoint = QueryEndpoint(entry.first, options.include_endpoint_ports, options.validation_policy);
-    if (!endpoint.has_value()) {
+    const Folded<EndpointRegistrationValue>* registration = winning_endpoint(impl_->state, entry.first);
+    if (registration == nullptr) {
       continue;
     }
-    view.endpoints.push_back(std::move(endpoint).value());
-    if (view.endpoints.size() >= impl_->limits.max_snapshot_entries) {
-      break;
+    // Not through QueryEndpoint: that takes the lock again, and a writer that
+    // waits in between would block both for ever.
+    view.endpoints.push_back(build_endpoint_view(impl_->state, impl_->limits, entry.first,
+                                                 registration->value.descriptor, options.include_endpoint_ports,
+                                                 options.validation_policy));
+    if (too_large(view.endpoints.size())) {
+      return refuse();
     }
   }
   if (options.object.is_nil()) {
@@ -3367,8 +3878,8 @@ Outcome<TopologyView> Registry::QueryTopology(const QueryOptions& options) const
         continue;
       }
       view.ports.push_back(derive_port_view(impl_->state, impl_->limits, entry.first, options.validation_policy));
-      if (view.ports.size() >= impl_->limits.max_snapshot_entries) {
-        break;
+      if (too_large(view.ports.size())) {
+        return refuse();
       }
     }
   }
@@ -3389,8 +3900,7 @@ Outcome<ObjectHistory> Registry::QueryHistory(ObjectId object, std::uint32_t max
   history.object = object;
   std::uint32_t dropped = 0;
   history.events =
-      collect_history(impl_->state, object, impl_->limits, std::min(max_events, impl_->limits.max_history_events),
-                      dropped);
+      collect_history(impl_->state, object, std::min(max_events, impl_->limits.max_history_events), dropped);
   history.dropped_events = dropped;
   return history;
 }
@@ -3403,9 +3913,13 @@ std::vector<PortView> Registry::QueryPortsByState(PortAttachmentState state, Val
 Outcome<InspectionView> Registry::Inspect(std::uint32_t max_entries) const {
   std::shared_lock lock(impl_->mutex);
   InspectionView view;
-  const std::uint32_t bound = std::min(max_entries, impl_->limits.max_snapshot_entries);
+  const std::size_t bound = std::min(max_entries, impl_->limits.max_snapshot_entries);
 
+  const std::map<SourceIncarnationKey, std::uint64_t> session_claims = claims_by_session(impl_->state);
   for (const auto& entry : impl_->state.sessions) {
+    if (view.fenced_sessions.size() >= bound) {
+      break;
+    }
     if (!detail::session_is_fenced(impl_->state, entry.first)) {
       continue;
     }
@@ -3414,17 +3928,14 @@ Outcome<InspectionView> Registry::Inspect(std::uint32_t max_entries) const {
     fenced.source = entry.first.source;
     fenced.incarnation = entry.first.incarnation;
     fenced.fenced_by = source == impl_->state.sources.end() ? Incarnation{} : source->second.current_incarnation;
-    fenced.claims = count_session_claims(impl_->state, entry.first);
+    fenced.claims = claims_of(session_claims, entry.first);
     view.fenced_sessions.push_back(fenced);
-    if (view.fenced_sessions.size() >= bound) {
-      break;
-    }
   }
 
   const std::map<ObjectId, std::uint64_t> fenced_by_object = fenced_claims_by_object(impl_->state);
   for (const auto& entry : fenced_by_object) {
-    if (entry.second == 0) {
-      continue;
+    if (view.fenced_objects.size() >= bound) {
+      break;
     }
     FencedObjectView object;
     object.object = entry.first;
@@ -3435,62 +3946,31 @@ Outcome<InspectionView> Registry::Inspect(std::uint32_t max_entries) const {
       object.physical_label = registration->value.descriptor.physical_label;
     }
     view.fenced_objects.push_back(std::move(object));
-    if (view.fenced_objects.size() >= bound) {
-      break;
-    }
   }
 
+  // The summary covers the whole graph; only the lists are bounded.
+  std::vector<PortView> all_ports;
+  all_ports.reserve(impl_->state.port_records.size());
   for (const auto& entry : impl_->state.port_records) {
-    if (!detail::object_exists(impl_->state, entry.second.begin()->second.value.subject.object)) {
-      PendingReferenceView pending;
-      pending.kind = EvidenceKind::Attach;
-      pending.source = entry.second.begin()->first.owner.source;
-      pending.incarnation = entry.second.begin()->first.owner.incarnation;
-      pending.generation = entry.second.begin()->second.meta.generation;
-      pending.evidence = entry.second.begin()->second.meta.evidence;
-      pending.detail = "the attached object is not registered yet";
-      view.pending_references.push_back(std::move(pending));
-      continue;
-    }
-    if (!detail::port_exists(impl_->state, entry.first)) {
-      PendingReferenceView pending;
-      pending.kind = EvidenceKind::Attach;
-      pending.source = entry.second.begin()->first.owner.source;
-      pending.incarnation = entry.second.begin()->first.owner.incarnation;
-      pending.generation = entry.second.begin()->second.meta.generation;
-      pending.evidence = entry.second.begin()->second.meta.evidence;
-      pending.detail = "the port is not registered yet";
-      view.pending_references.push_back(std::move(pending));
-      continue;
-    }
-    PortView port = derive_port_view(impl_->state, impl_->limits, entry.first, ValidationPolicy::IncludeAll);
-    if (port.validation == ValidationState::Unvalidated && port.state != PortAttachmentState::Unknown) {
-      view.unvalidated_ports.push_back(std::move(port));
-      if (view.unvalidated_ports.size() >= bound) {
-        break;
-      }
+    all_ports.push_back(derive_port_view(impl_->state, impl_->limits, entry.first, ValidationPolicy::IncludeAll));
+    const PortView& port = all_ports.back();
+    if (view.unvalidated_ports.size() < bound && port.validation == ValidationState::Unvalidated &&
+        port.state != PortAttachmentState::Unknown) {
+      view.unvalidated_ports.push_back(port);
     }
   }
+  view.pending_references = collect_pending_references(impl_->state, bound);
 
-  view.refusals.assign(impl_->refusals.begin(), impl_->refusals.end());
-  const std::vector<PortView> all_ports = [&] {
-    std::vector<PortView> ports;
-    for (const auto& entry : impl_->state.port_records) {
-      ports.push_back(derive_port_view(impl_->state, impl_->limits, entry.first, ValidationPolicy::IncludeAll));
-      if (ports.size() >= bound) {
-        break;
-      }
-    }
-    return ports;
-  }();
+  // The newest refusals, oldest first.
+  const std::size_t refusals = std::min(bound, impl_->refusals.size());
+  view.refusals.assign(impl_->refusals.end() - static_cast<std::ptrdiff_t>(refusals), impl_->refusals.end());
+
   std::vector<ObjectView> objects;
+  objects.reserve(impl_->state.object_registrations.size());
+  QueryOptions options;
+  options.include_object_sides = false;
   for (const auto& entry : impl_->state.object_registrations) {
-    QueryOptions options;
-    options.include_object_sides = false;
-    objects.push_back(derive_object_view(impl_->state, impl_->limits, entry.first, options, impl_->history_per_key));
-    if (objects.size() >= bound) {
-      break;
-    }
+    objects.push_back(derive_object_view(impl_->state, impl_->limits, entry.first, options));
   }
   view.summary =
       summarize(all_ports, objects, count_fenced_claims(impl_->state), count_pending_claims(impl_->state));
@@ -3504,13 +3984,21 @@ Outcome<TopologySnapshot> Registry::Snapshot() const {
 
 Outcome<Digest256> Registry::GraphDigest() const {
   std::shared_lock lock(impl_->mutex);
-  return build_snapshot(impl_->state, impl_->limits).graph_digest();
+  const Outcome<TopologySnapshot> snapshot = build_snapshot(impl_->state, impl_->limits);
+  if (!snapshot.has_value()) {
+    return make_error<Digest256>(snapshot.error());
+  }
+  return snapshot.value().graph_digest();
 }
 
 Outcome<SnapshotEnvelope> Registry::SnapshotWithMetadata() const {
   std::shared_lock lock(impl_->mutex);
+  Outcome<TopologySnapshot> snapshot = build_snapshot(impl_->state, impl_->limits);
+  if (!snapshot.has_value()) {
+    return make_error<SnapshotEnvelope>(snapshot.error());
+  }
   SnapshotEnvelope envelope;
-  envelope.snapshot = build_snapshot(impl_->state, impl_->limits);
+  envelope.snapshot = std::move(snapshot).value();
   envelope.digest = envelope.snapshot.digest();
   envelope.generated_at = now_timestamp();
   for (const auto& entry : impl_->state.port_records) {
@@ -3555,9 +4043,15 @@ Outcome<void> Registry::Compact() {
   RegistryState image = impl_->state;
   detail::clear_volatile(image);
   Encoder encoder;
-  detail::encode_state(encoder, image, impl_->limits);
+  encode_store_image(encoder, image, impl_->limits);
   if (!encoder.ok()) {
     return make_error(ErrorCode::CapacityExceeded, "the state image exceeds the encoder ceiling");
+  }
+  // The image replaces the whole log, so it must be readable before it does.
+  Decoder check(encoder.view());
+  RegistryState readable;
+  if (!decode_store_image(check, impl_->limits, readable)) {
+    return make_error(ErrorCode::CapacityExceeded, "the state image exceeds the limits it would be read with");
   }
   std::vector<StoreRecord> records;
   StoreRecord record;

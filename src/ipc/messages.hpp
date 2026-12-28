@@ -9,10 +9,12 @@
 #ifndef CABLE_REGISTRY_IPC_MESSAGES_HPP
 #define CABLE_REGISTRY_IPC_MESSAGES_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cable_registry/codec.hpp"
@@ -23,6 +25,11 @@
 #include "cable_registry/serialization.hpp"
 
 namespace cable_registry::ipc {
+
+/// Whether @p payload is the one the frame header @p header was written for.
+/// A reader that takes header and payload apart checks this before it uses the
+/// payload; decode_frame() does it for a whole frame.
+bool payload_matches_header(std::span<const std::byte> header, std::span<const std::byte> payload) noexcept;
 
 inline void encode_policy(Encoder& out, ValidationPolicy policy) {
   out.u8(static_cast<std::uint8_t>(policy));
@@ -79,8 +86,14 @@ inline void encode_digest(Encoder& out, const Digest256& value) {
 }
 
 inline void encode_failure(Encoder& out, const Error& error, const Limits& limits) {
+  // The explanation is shortened to what the frame and the reader accept: the
+  // code has to arrive whatever the text was.
+  constexpr std::uint32_t kFixedBytes = 6;
+  const std::uint32_t frame_bound =
+      limits.max_frame_payload_bytes > kFixedBytes ? limits.max_frame_payload_bytes - kFixedBytes : 0;
+  const std::uint32_t bound = std::min(limits.max_string_bytes, frame_bound);
   out.u16(static_cast<std::uint16_t>(error.code()));
-  out.string(error.message(), limits.max_string_bytes);
+  out.string(std::string_view(error.message()).substr(0, bound), bound);
 }
 
 inline bool decode_failure(Decoder& in, const Limits& limits, Error& out) {
@@ -89,7 +102,7 @@ inline bool decode_failure(Decoder& in, const Limits& limits, Error& out) {
   if (!in.u16(code) || !in.string(message, limits.max_string_bytes)) {
     return false;
   }
-  if (code > static_cast<std::uint16_t>(ErrorCode::PermissionDenied)) {
+  if (code == static_cast<std::uint16_t>(ErrorCode::Ok) || code > static_cast<std::uint16_t>(ErrorCode::Internal)) {
     return false;
   }
   out = Error(static_cast<ErrorCode>(code), std::move(message));
@@ -149,7 +162,9 @@ inline bool decode_publish_batch_request(std::span<const std::byte> data,
                                          std::vector<Evidence>& out) {
   Decoder decoder(data);
   std::uint32_t count = 0;
-  if (!decoder.u32(count) || count > limits.max_evidence_batch) {
+  // No record takes less than a byte, so a count above the bytes that are there
+  // is refused before it reserves anything.
+  if (!decoder.u32(count) || count > limits.max_evidence_batch || count > decoder.remaining()) {
     return false;
   }
   std::vector<Evidence> staged;

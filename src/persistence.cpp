@@ -67,7 +67,8 @@ void store_u64(std::span<std::byte> out, std::size_t offset, std::uint64_t value
 std::uint16_t load_u16(std::span<const std::byte> in, std::size_t offset) noexcept {
   std::uint16_t value = 0;
   for (int index = 0; index < 2; ++index) {
-    value |= static_cast<std::uint16_t>(in[offset + static_cast<std::size_t>(index)]) << (index * 8);
+    value = static_cast<std::uint16_t>(
+        value | (static_cast<unsigned>(in[offset + static_cast<std::size_t>(index)]) << (index * 8)));
   }
   return value;
 }
@@ -91,6 +92,13 @@ std::uint64_t load_u64(std::span<const std::byte> in, std::size_t offset) noexce
 bool valid_record_kind(RecordKind kind) noexcept {
   return kind == RecordKind::SessionOpen || kind == RecordKind::SessionClose || kind == RecordKind::Evidence ||
          kind == RecordKind::StateSnapshot;
+}
+
+/// Largest payload of a record of this kind.
+std::uint64_t payload_bound(RecordKind kind, const StoreOptions& options) noexcept {
+  return kind == RecordKind::StateSnapshot
+             ? std::max<std::uint64_t>(options.max_record_bytes, Encoder::kMaxEncodedBytes)
+             : options.max_record_bytes;
 }
 
 /// The chain contribution of one record: everything from the kind field up to
@@ -177,7 +185,29 @@ struct Store::Impl {
   std::uint64_t valid_end = 0;
   std::uint64_t next_sequence = 1;
   std::vector<std::byte> scratch;
+  /// Bytes of a refused record may lie behind write_offset.
+  bool tail_dirty = false;
+
+  /// Takes the bytes of a refused record back. Left in place, a later and
+  /// shorter record would end inside them and the next open would find damage.
+  bool drop_refused_tail() {
+    if (tail_dirty && file.Truncate(write_offset).has_value()) {
+      tail_dirty = false;
+    }
+    return !tail_dirty;
+  }
 };
+
+namespace {
+
+/// The rewrite target beside the log.
+std::filesystem::path temporary_of(const std::filesystem::path& log) {
+  std::filesystem::path temporary = log;
+  temporary += ".tmp";
+  return temporary;
+}
+
+} // namespace
 
 Store::~Store() {
   Close();
@@ -212,19 +242,6 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
     return make_error<std::unique_ptr<Store>>(directories.error());
   }
 
-  const std::filesystem::path temporary = std::filesystem::path(options.path.string() + ".tmp");
-  if (detail::file_exists(temporary)) {
-    // A leftover rewrite target was never committed; the committed log is
-    // still authoritative, so removing it is the conservative action.
-    Outcome<void> removed = detail::remove_file(temporary);
-    if (!removed.has_value()) {
-      report.issue = RecoveryIssue::IoFailure;
-      report.detail = removed.error().message();
-      return make_error<std::unique_ptr<Store>>(removed.error());
-    }
-  }
-
-  const bool existed = detail::file_exists(options.path);
   auto store = std::unique_ptr<Store>(new Store());
   store->options_ = options;
   store->impl_ = std::make_unique<Impl>();
@@ -237,6 +254,20 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
   }
   store->impl_->file = std::move(handle).value();
 
+  // Only the process that owns the log may judge what lies beside it: another
+  // one may be in the middle of a rewrite.
+  const std::filesystem::path temporary = temporary_of(options.path);
+  if (detail::file_exists(temporary)) {
+    // A leftover rewrite target was never committed; the committed log is
+    // still authoritative, so removing it is the conservative action.
+    Outcome<void> removed = detail::remove_file(temporary);
+    if (!removed.has_value()) {
+      report.issue = RecoveryIssue::IoFailure;
+      report.detail = removed.error().message();
+      return make_error<std::unique_ptr<Store>>(removed.error());
+    }
+  }
+
   Outcome<std::uint64_t> size = store->impl_->file.Size();
   if (!size.has_value()) {
     report.issue = RecoveryIssue::IoFailure;
@@ -248,16 +279,22 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
   report.chain_intact = true;
   store->chain_ = sha256(std::string_view());
 
-  if (!existed || file_size == 0) {
+  if (file_size == 0) {
     std::array<std::byte, kHeaderBytes> header{};
     fill_header(header);
     Outcome<void> written = store->impl_->file.WriteAt(0, header);
-    if (!written.has_value()) {
-      return make_error<std::unique_ptr<Store>>(written.error());
+    if (written.has_value()) {
+      written = store->impl_->file.Sync();
     }
-    Outcome<void> synced = store->impl_->file.Sync();
-    if (!synced.has_value()) {
-      return make_error<std::unique_ptr<Store>>(synced.error());
+    if (written.has_value()) {
+      written = detail::sync_parent_directory(options.path);
+    }
+    if (!written.has_value()) {
+      report.opened = false;
+      report.chain_intact = false;
+      report.issue = RecoveryIssue::IoFailure;
+      report.detail = written.error().message();
+      return make_error<std::unique_ptr<Store>>(written.error());
     }
     store->impl_->write_offset = kHeaderBytes;
     store->impl_->valid_end = kHeaderBytes;
@@ -359,7 +396,18 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
     const std::uint32_t payload_crc = load_u32(record_header, 20);
 
     if (static_cast<std::uint64_t>(frame_bytes) + 4 > remaining) {
-      stop = ScanStop{true, true, RecoveryIssue::TruncatedTail, offset, "record extends past the end of the store"};
+      // An append that was cut short left an intact header: the next record in
+      // sequence, with lengths that agree. Any other header is damaged itself,
+      // and the records behind it may be intact.
+      const bool cut_short =
+          flags == kRecordFlagsNone && valid_record_kind(kind) && record_sequence == sequence &&
+          payload_bytes <= payload_bound(kind, options) &&
+          static_cast<std::uint64_t>(payload_bytes) + kRecordHeaderBytes + kRecordTrailerBytes ==
+              static_cast<std::uint64_t>(frame_bytes) + 4;
+      stop = cut_short ? ScanStop{true, true, RecoveryIssue::TruncatedTail, offset,
+                                  "record extends past the end of the store"}
+                       : ScanStop{true, false, RecoveryIssue::CorruptRecordSalvaged, offset,
+                                  "record length reaches past the end of the store"};
       break;
     }
     if (frame_bytes < (kMinRecordBytes - 4)) {
@@ -379,7 +427,7 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
       stop = ScanStop{true, false, RecoveryIssue::CorruptRecordSalvaged, offset, "record payload length is inconsistent"};
       break;
     }
-    if (payload_bytes > options.max_record_bytes) {
+    if (payload_bytes > payload_bound(kind, options)) {
       stop = ScanStop{true, false, RecoveryIssue::CorruptRecordSalvaged, offset, "record payload exceeds the configured limit"};
       break;
     }
@@ -444,6 +492,7 @@ Outcome<std::unique_ptr<Store>> Store::Open(const StoreOptions& options, Recover
       report.opened = false;
       report.chain_intact = false;
       report.records_rejected = 1;
+      report.bytes_discarded = 0; // the refused log is left as it is
       const ErrorCode code =
           stop.issue == RecoveryIssue::ChainBreak ? ErrorCode::CorruptStore : ErrorCode::CorruptStore;
       return make_error<std::unique_ptr<Store>>(
@@ -498,16 +547,20 @@ Outcome<void> Store::Append(RecordKind kind, std::span<const std::byte> payload)
   if (!valid_record_kind(kind)) {
     return make_error(ErrorCode::InvalidArgument, "record kind is not understood");
   }
-  if (payload.size() > options_.max_record_bytes) {
+  if (payload.size() > payload_bound(kind, options_)) {
     return make_error(ErrorCode::CapacityExceeded,
                       "record of " + std::to_string(payload.size()) + " bytes exceeds the " +
-                          std::to_string(options_.max_record_bytes) + " byte limit");
+                          std::to_string(payload_bound(kind, options_)) + " byte limit");
   }
 
   std::uint64_t frame_bytes = 0;
   if (!checked_add(kRecordHeaderBytes, static_cast<std::uint64_t>(payload.size()), frame_bytes) ||
       !checked_add(frame_bytes, kRecordTrailerBytes, frame_bytes)) {
     return make_error(ErrorCode::CapacityExceeded, "record length overflows");
+  }
+
+  if (!impl_->drop_refused_tail()) {
+    return make_error(ErrorCode::PersistenceFailure, "the log still ends in a record that was refused");
   }
 
   const std::uint64_t sequence = impl_->next_sequence;
@@ -529,16 +582,17 @@ Outcome<void> Store::Append(RecordKind kind, std::span<const std::byte> payload)
   const std::size_t crc_offset = kRecordHeaderBytes + payload.size() + kChainBytes;
   store_u32(frame_view, crc_offset, crc32c(std::span<const std::byte>(frame.data(), crc_offset)));
 
+  impl_->tail_dirty = true;
   Outcome<void> written = impl_->file.WriteAt(impl_->write_offset, frame);
+  if (written.has_value() && options_.fsync_on_commit) {
+    written = impl_->file.Sync();
+  }
   if (!written.has_value()) {
+    // The record is refused, so it must not be there after a restart either.
+    (void)impl_->drop_refused_tail();
     return make_error(ErrorCode::PersistenceFailure, written.error().message());
   }
-  if (options_.fsync_on_commit) {
-    Outcome<void> synced = impl_->file.Sync();
-    if (!synced.has_value()) {
-      return make_error(ErrorCode::PersistenceFailure, synced.error().message());
-    }
-  }
+  impl_->tail_dirty = false;
 
   impl_->write_offset += frame_bytes;
   impl_->valid_end = impl_->write_offset;
@@ -612,23 +666,30 @@ Outcome<void> Store::Rewrite(std::span<const StoreRecord> records) {
     return make_error(ErrorCode::Internal, "the store must be replayed before it is rewritten");
   }
 
-  const std::filesystem::path temporary = std::filesystem::path(options_.path.string() + ".tmp");
+  const std::filesystem::path temporary = temporary_of(options_.path);
   Outcome<void> removed = detail::remove_file(temporary);
   if (!removed.has_value()) {
     return make_error(removed.error());
   }
 
-  Outcome<detail::FileHandle> handle = detail::FileHandle::Open(temporary, false, true, true);
+  Outcome<detail::FileHandle> handle = detail::FileHandle::Open(temporary, true, true, true);
   if (!handle.has_value()) {
     return make_error(handle.error());
   }
   detail::FileHandle file = std::move(handle).value();
+  // A rewrite that fails takes its target with it.
+  const auto abandon = [&file, &temporary](Error error) {
+    file.Close();
+    Outcome<void> cleaned = detail::remove_file(temporary);
+    (void)cleaned;
+    return make_error(std::move(error));
+  };
 
   std::array<std::byte, kHeaderBytes> header{};
   fill_header(header);
   Outcome<void> header_written = file.WriteAt(0, header);
   if (!header_written.has_value()) {
-    return make_error(header_written.error());
+    return abandon(header_written.error());
   }
 
   std::uint64_t offset = kHeaderBytes;
@@ -638,15 +699,15 @@ Outcome<void> Store::Rewrite(std::span<const StoreRecord> records) {
   std::vector<std::byte> frame;
   for (const StoreRecord& record : records) {
     if (!valid_record_kind(record.kind)) {
-      return make_error(ErrorCode::InvalidArgument, "rewrite record kind is not understood");
+      return abandon(Error(ErrorCode::InvalidArgument, "rewrite record kind is not understood"));
     }
-    if (record.payload.size() > options_.max_record_bytes) {
-      return make_error(ErrorCode::CapacityExceeded, "rewrite record exceeds the configured record limit");
+    if (record.payload.size() > payload_bound(record.kind, options_)) {
+      return abandon(Error(ErrorCode::CapacityExceeded, "rewrite record exceeds the configured record limit"));
     }
     std::uint64_t frame_bytes = 0;
     if (!checked_add(kRecordHeaderBytes, static_cast<std::uint64_t>(record.payload.size()), frame_bytes) ||
         !checked_add(frame_bytes, kRecordTrailerBytes, frame_bytes)) {
-      return make_error(ErrorCode::CapacityExceeded, "rewrite record length overflows");
+      return abandon(Error(ErrorCode::CapacityExceeded, "rewrite record length overflows"));
     }
     frame.assign(static_cast<std::size_t>(frame_bytes), std::byte{0});
     auto frame_view = std::span<std::byte>(frame.data(), frame.size());
@@ -667,7 +728,7 @@ Outcome<void> Store::Rewrite(std::span<const StoreRecord> records) {
 
     Outcome<void> write_result = file.WriteAt(offset, frame);
     if (!write_result.has_value()) {
-      return make_error(write_result.error());
+      return abandon(write_result.error());
     }
     offset += frame_bytes;
     chain = record_chain;
@@ -677,32 +738,27 @@ Outcome<void> Store::Rewrite(std::span<const StoreRecord> records) {
 
   Outcome<void> synced = file.Sync();
   if (!synced.has_value()) {
-    return make_error(synced.error());
+    return abandon(synced.error());
   }
-  file.Close();
 
   // The handle on the log is released before the rename. Some platforms refuse
   // to replace a file that this process still has open, and the rename is
   // atomic either way: a crash between the close and the rename leaves the
   // original log untouched and a stray temporary that the next open removes.
+  // The handle on the new file stays open and names the log after the rename.
   impl_->file.Close();
   Outcome<void> replaced = detail::atomic_replace(temporary, options_.path);
   if (!replaced.has_value()) {
-    Outcome<void> cleaned = detail::remove_file(temporary);
-    (void)cleaned;
     // Put the store back into a usable state against the original log.
     Outcome<detail::FileHandle> restored = detail::FileHandle::Open(options_.path, true, true, false);
     if (restored.has_value()) {
       impl_->file = std::move(restored).value();
     }
-    return make_error(replaced.error());
+    return abandon(replaced.error());
   }
 
-  Outcome<detail::FileHandle> reopened = detail::FileHandle::Open(options_.path, true, true, false);
-  if (!reopened.has_value()) {
-    return make_error(reopened.error());
-  }
-  impl_->file = std::move(reopened).value();
+  impl_->file = std::move(file);
+  impl_->tail_dirty = false;
   impl_->write_offset = offset;
   impl_->valid_end = offset;
   impl_->next_sequence = sequence;
@@ -712,7 +768,7 @@ Outcome<void> Store::Rewrite(std::span<const StoreRecord> records) {
   records_since_rewrite_ = 0;
   chain_ = chain;
   ++rewrite_count_;
-  return Outcome<void>();
+  return detail::sync_parent_directory(options_.path);
 }
 
 void Store::Close() {
@@ -721,6 +777,11 @@ void Store::Close() {
   }
   closed_ = true;
   if (impl_) {
+    if (impl_->file.valid()) {
+      (void)impl_->drop_refused_tail();
+      Outcome<void> synced = impl_->file.Sync();
+      (void)synced;
+    }
     impl_->file.Close();
   }
 }

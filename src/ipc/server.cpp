@@ -26,6 +26,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -46,9 +47,9 @@
 namespace cable_registry::ipc {
 namespace {
 
-/// Sends one frame. A failure is ignored here: the connection is already gone
-/// and the thread is about to close it.
-void send_frame(detail::Socket& connection,
+/// Sends one frame. Returns false when the peer did not get it, which ends the
+/// connection: a peer that waits for this answer must see that none comes.
+bool send_frame(detail::Socket& connection,
                 MessageType type,
                 std::uint64_t request_id,
                 std::span<const std::byte> payload,
@@ -57,10 +58,9 @@ void send_frame(detail::Socket& connection,
                 int poll_ms) {
   const std::vector<std::byte> frame = encode_frame(type, request_id, payload, max_payload);
   if (frame.empty()) {
-    return;
+    return false;
   }
-  const Outcome<void> sent = connection.send_all(frame, stop, poll_ms);
-  (void)sent;
+  return connection.send_all(frame, stop, poll_ms).has_value();
 }
 
 } // namespace
@@ -78,6 +78,12 @@ struct Server::Impl {
   /// not a session deadline and never cuts a transfer short.
   static constexpr int kPollMs = 25;
 
+  /// Refused connections kept open so that their peers can read the refusal.
+  static constexpr std::size_t kMaxRefusedKept = 64;
+
+  /// Held for the whole of Stop(), so that a second caller returns only when
+  /// the server has stopped and the acceptor is joined once.
+  std::mutex stop_mutex;
   std::mutex mutex;
   std::condition_variable live_cv;
   std::condition_variable shutdown_requested_cv;
@@ -99,6 +105,18 @@ struct Server::Impl {
       response = encoder.take();
       return MessageType::Failure;
     };
+    // An encoder that refused a value yields nothing, and a payload above the
+    // bound cannot be framed. Both are reported instead of leaving the peer
+    // without an answer.
+    auto reply = [&](std::vector<std::byte> encoded, MessageType type) {
+      if (encoded.empty() || encoded.size() > limits.max_frame_payload_bytes) {
+        return fail(Error(ErrorCode::CapacityExceeded,
+                          "the reply does not fit in one frame; query a smaller part of the graph or raise the "
+                          "payload limit"));
+      }
+      response = std::move(encoded);
+      return type;
+    };
 
     switch (request.type) {
       case MessageType::Hello: {
@@ -109,8 +127,7 @@ struct Server::Impl {
         hello.max_payload_bytes = limits.max_frame_payload_bytes;
         hello.shutdown_allowed = options.allow_shutdown;
         hello.identity = std::string("cable-registry/") + version_string();
-        response = encode_hello(hello, limits);
-        return MessageType::HelloAck;
+        return reply(encode_hello(hello, limits), MessageType::HelloAck);
       }
       case MessageType::OpenSession: {
         SourceDescriptor descriptor;
@@ -124,8 +141,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_open_session_result(encoder, result.value(), limits);
-        response = encoder.take();
-        return MessageType::OpenSessionAck;
+        return reply(encoder.take(), MessageType::OpenSessionAck);
       }
       case MessageType::CloseSession: {
         SourceIncarnationKey key;
@@ -150,8 +166,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_ingest_result(encoder, result.value(), limits);
-        response = encoder.take();
-        return MessageType::PublishAck;
+        return reply(encoder.take(), MessageType::PublishAck);
       }
       case MessageType::PublishBatch: {
         std::vector<Evidence> batch;
@@ -159,8 +174,7 @@ struct Server::Impl {
           return fail(Error(ErrorCode::ProtocolViolation, "the publish-batch request is malformed"));
         }
         const std::vector<IngestResult> results = registry_ref.IngestBatch(batch);
-        response = encode_ingest_results(results, limits);
-        return MessageType::PublishBatchAck;
+        return reply(encode_ingest_results(results, limits), MessageType::PublishBatchAck);
       }
       case MessageType::QueryPort: {
         PortRef port;
@@ -174,8 +188,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_port_view(encoder, view.value(), limits);
-        response = encoder.take();
-        return MessageType::QueryPortAck;
+        return reply(encoder.take(), MessageType::QueryPortAck);
       }
       case MessageType::QueryEndpoint: {
         EndpointId endpoint;
@@ -190,8 +203,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_endpoint_view(encoder, view.value(), limits);
-        response = encoder.take();
-        return MessageType::QueryEndpointAck;
+        return reply(encoder.take(), MessageType::QueryEndpointAck);
       }
       case MessageType::QueryObject: {
         ObjectId object;
@@ -205,8 +217,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_object_view(encoder, view.value(), limits);
-        response = encoder.take();
-        return MessageType::QueryObjectAck;
+        return reply(encoder.take(), MessageType::QueryObjectAck);
       }
       case MessageType::QueryHistory: {
         ObjectId object;
@@ -220,8 +231,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_object_history(encoder, history.value(), limits);
-        response = encoder.take();
-        return MessageType::QueryHistoryAck;
+        return reply(encoder.take(), MessageType::QueryHistoryAck);
       }
       case MessageType::Inspect: {
         std::uint32_t max_entries = 0;
@@ -234,8 +244,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_inspection_view(encoder, view.value(), limits);
-        response = encoder.take();
-        return MessageType::InspectAck;
+        return reply(encoder.take(), MessageType::InspectAck);
       }
       case MessageType::Snapshot: {
         const Outcome<TopologySnapshot> snapshot = registry_ref.Snapshot();
@@ -244,13 +253,7 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_topology_snapshot(encoder, snapshot.value(), limits);
-        response = encoder.take();
-        if (response.size() + kFrameHeaderBytes > limits.max_frame_payload_bytes) {
-          return fail(Error(ErrorCode::CapacityExceeded,
-                            "the snapshot does not fit in one frame; query a smaller part of the graph or "
-                            "raise the payload limit"));
-        }
-        return MessageType::SnapshotAck;
+        return reply(encoder.take(), MessageType::SnapshotAck);
       }
       case MessageType::Digest: {
         const Outcome<Digest256> digest = registry_ref.GraphDigest();
@@ -259,14 +262,12 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_digest(encoder, digest.value());
-        response = encoder.take();
-        return MessageType::DigestAck;
+        return reply(encoder.take(), MessageType::DigestAck);
       }
       case MessageType::Stats: {
         Encoder encoder;
         encode_registry_stats(encoder, registry_ref.Stats(), limits);
-        response = encoder.take();
-        return MessageType::StatsAck;
+        return reply(encoder.take(), MessageType::StatsAck);
       }
       case MessageType::Shutdown: {
         if (!options.allow_shutdown) {
@@ -278,6 +279,17 @@ struct Server::Impl {
       default:
         return fail(Error(ErrorCode::ProtocolViolation,
                           std::string("message type ") + to_string(request.type) + " is not a request"));
+    }
+  }
+
+  /// Lets a refused peer read the refusal. Closing a socket with unread input
+  /// resets the connection, and the reset destroys an answer that is still on
+  /// its way; so the sending direction ends and the rest of the input is
+  /// discarded until the peer closes or the server stops.
+  void finish_refused(detail::Socket& connection) {
+    connection.finish_sending();
+    std::array<std::byte, 4096> discarded{};
+    while (connection.receive_exact(discarded, stop_flag, kPollMs).has_value()) {
     }
   }
 
@@ -305,8 +317,10 @@ struct Server::Impl {
         }
         Encoder encoder;
         encode_failure(encoder, decoded.error(), limits);
-        send_frame(connection, MessageType::Failure, request_id, encoder.view(),
-                   limits.max_frame_payload_bytes, stop_flag, kPollMs);
+        if (send_frame(connection, MessageType::Failure, request_id, encoder.view(),
+                       limits.max_frame_payload_bytes, stop_flag, kPollMs)) {
+          finish_refused(connection);
+        }
         return;
       }
 
@@ -316,6 +330,23 @@ struct Server::Impl {
         if (!got_payload.has_value()) {
           return;
         }
+      }
+      if (!payload_matches_header(header, payload)) {
+        // The header was intact, so the framing still is: only this message is
+        // refused.
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          ++stats.frames_rejected;
+          ++stats.protocol_failures;
+        }
+        Encoder encoder;
+        encode_failure(encoder,
+                       Error(ErrorCode::ProtocolViolation, "the frame payload checksum does not match"), limits);
+        if (!send_frame(connection, MessageType::Failure, request_id, encoder.view(),
+                        limits.max_frame_payload_bytes, stop_flag, kPollMs)) {
+          return;
+        }
+        continue;
       }
 
       Frame request;
@@ -329,8 +360,8 @@ struct Server::Impl {
         std::lock_guard<std::mutex> lock(mutex);
         ++stats.requests_served;
       }
-      send_frame(connection, response_type, request_id, response, limits.max_frame_payload_bytes, stop_flag,
-                 kPollMs);
+      const bool answered = send_frame(connection, response_type, request_id, response,
+                                       limits.max_frame_payload_bytes, stop_flag, kPollMs);
 
       if (response_type == MessageType::ShutdownAck) {
         {
@@ -338,6 +369,9 @@ struct Server::Impl {
           shutdown_requested = true;
         }
         shutdown_requested_cv.notify_all();
+        return;
+      }
+      if (!answered) {
         return;
       }
     }
@@ -350,35 +384,68 @@ struct Server::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       active.erase(connection.get());
       --live_connections;
+      // Under the lock: Stop() may return, and the server may be destroyed, as
+      // soon as the count is zero and the lock is free.
+      live_cv.notify_all();
     }
-    live_cv.notify_all();
   }
 
   void accept_loop() {
+    std::deque<std::shared_ptr<detail::Socket>> refused;
     while (true) {
-      const Outcome<int> ready = detail::Socket::wait_readable(listener, wakeup_reader);
+      const Outcome<int> ready = detail::Socket::wait_readable(wakeup_reader, listener);
       if (!ready.has_value()) {
         return;
       }
-      if (ready.value() == 1) {
+      if (ready.value() == 0) {
         return; // The wakeup socket fired: the server is stopping.
       }
       Outcome<detail::Socket> accepted = listener.accept();
       if (!accepted.has_value()) {
-        return;
+        // A peer that gave up before it was accepted, or a moment without free
+        // descriptors, does not end the service. The pause keeps an error that
+        // lasts from spinning, and a stop request ends it.
+        const Outcome<bool> woken = detail::Socket::wait_ready(wakeup_reader, true, kPollMs);
+        if (!woken.has_value() || woken.value()) {
+          return;
+        }
+        continue;
       }
       auto connection = std::make_shared<detail::Socket>(std::move(accepted).value());
+      if (!connection->set_nonblocking().has_value()) {
+        continue;
+      }
+      bool admitted = false;
       {
         std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || live_connections >= options.max_connections) {
+        if (!stopping && live_connections < options.max_connections) {
+          admitted = true;
+          ++stats.connections_accepted;
+          ++live_connections;
+          active.insert(connection.get());
+        } else {
           ++stats.connections_rejected;
-          connection->shutdown();
-          connection->close();
-          continue;
         }
-        ++stats.connections_accepted;
-        ++live_connections;
-        active.insert(connection.get());
+      }
+      if (!admitted) {
+        // The refusal travels as a typed failure like every other one. The
+        // socket stays open for a while: closing it before the peer's greeting
+        // was read would reset the connection and destroy the refusal.
+        Encoder encoder;
+        encode_failure(encoder,
+                       Error(ErrorCode::CapacityExceeded,
+                             "the server already serves its limit of " + std::to_string(options.max_connections) +
+                                 " connections"),
+                       options.limits);
+        if (send_frame(*connection, MessageType::Failure, 0, encoder.view(),
+                       options.limits.max_frame_payload_bytes, stop_flag, kPollMs)) {
+          connection->finish_sending();
+          refused.push_back(connection);
+          if (refused.size() > kMaxRefusedKept) {
+            refused.pop_front();
+          }
+        }
+        continue;
       }
       try {
         std::thread([this, connection] { connection_thread(connection); }).detach();
@@ -422,6 +489,10 @@ Outcome<std::unique_ptr<Server>> Server::Start(Registry& registry, const ServerO
   if (!limits_valid.has_value()) {
     return make_error<std::unique_ptr<Server>>(limits_valid.error());
   }
+  if (options.bind_address.empty()) {
+    // The resolver takes an empty address for every interface of the host.
+    return make_error<std::unique_ptr<Server>>(ErrorCode::InvalidArgument, "the bind address must be set");
+  }
   if (options.max_connections == 0 || options.listen_backlog == 0) {
     return make_error<std::unique_ptr<Server>>(
         ErrorCode::InvalidArgument, "max_connections and listen_backlog must both be greater than zero");
@@ -444,6 +515,12 @@ Outcome<std::unique_ptr<Server>> Server::Start(Registry& registry, const ServerO
   }
   server->impl_->listener = std::move(listener).value();
   server->impl_->bound_port = bound_port;
+  // A connection that vanishes between the readiness check and accept() must
+  // not leave the acceptor waiting inside the operating system.
+  Outcome<void> nonblocking = server->impl_->listener.set_nonblocking();
+  if (!nonblocking.has_value()) {
+    return make_error<std::unique_ptr<Server>>(nonblocking.error());
+  }
 
   Outcome<std::pair<detail::Socket, detail::Socket>> wakeup = detail::Socket::make_pair();
   if (!wakeup.has_value()) {
@@ -470,6 +547,7 @@ void Server::Stop() {
   if (!impl_) {
     return;
   }
+  std::lock_guard<std::mutex> stopping_once(impl_->stop_mutex);
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->stopping = true;

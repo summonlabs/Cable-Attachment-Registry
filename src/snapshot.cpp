@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "cable_registry/codec.hpp"
@@ -22,13 +23,34 @@
 namespace cable_registry {
 namespace {
 
+/// The product of two limits, without wrapping around.
+std::uint32_t bounded_product(std::uint32_t left, std::uint32_t right) {
+  const std::uint64_t product = static_cast<std::uint64_t>(left) * right;
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(product, std::numeric_limits<std::uint32_t>::max()));
+}
+
+/// Claims behind one attachment or one conflict: at most one per source for an
+/// object side, and at most every claim record of a port.
+std::uint32_t max_claims(const Limits& limits) {
+  return std::max(limits.max_sources, limits.max_claim_records_per_port);
+}
+
+/// The strings of a snapshot were bounded by the registry that accepted them.
+/// Its identity must not depend on the defaults of whoever hashes it.
+Limits encoding_limits() {
+  Limits limits;
+  limits.max_string_bytes = std::numeric_limits<std::uint32_t>::max();
+  limits.max_capability_code_bytes = std::numeric_limits<std::uint32_t>::max();
+  return limits;
+}
+
 template <class T, class DecodeFn>
 bool decode_vector(Decoder& in, std::uint32_t max_count, std::vector<T>& out, DecodeFn decode_element) {
   std::uint32_t count = 0;
   if (!in.u32(count)) {
     return false;
   }
-  if (count > max_count) {
+  if (count > max_count || count > in.remaining()) {
     return false;
   }
   std::vector<T> staged;
@@ -97,7 +119,7 @@ void encode_claims(Encoder& out, const std::vector<SnapshotClaim>& claims) {
 }
 
 bool decode_claims(Decoder& in, const Limits& limits, std::vector<SnapshotClaim>& out) {
-  return decode_vector<SnapshotClaim>(in, limits.max_claim_records_per_port, out,
+  return decode_vector<SnapshotClaim>(in, max_claims(limits), out,
                                       [&](SnapshotClaim& element) { return decode_claim(in, element); });
 }
 
@@ -199,8 +221,9 @@ bool decode_port(Decoder& in, const Limits& limits, SnapshotPort& out) {
                                          })) {
     return false;
   }
+  // Up to three notes per attachment and three for the port itself.
   if (!decode_vector<SnapshotConflict>(in,
-                                       limits.max_claim_records_per_port,
+                                       bounded_product(limits.max_claim_records_per_port, 6),
                                        staged.conflicts,
                                        [&](SnapshotConflict& element) {
                                          return decode_conflict(in, limits, element);
@@ -272,7 +295,7 @@ bool decode_object(Decoder& in, const Limits& limits, SnapshotObject& out) {
     return false;
   }
   if (!decode_vector<SnapshotAttachment>(in,
-                                         limits.max_claim_records_per_port,
+                                         bounded_product(limits.max_sides_per_object, limits.max_sources),
                                          staged.attachments,
                                          [&](SnapshotAttachment& element) {
                                            return decode_attachment(in, limits, element);
@@ -375,7 +398,10 @@ void canonicalise(TopologySnapshot& snapshot) {
                 if (left.port != right.port) {
                   return left.port < right.port;
                 }
-                return left.slot < right.slot;
+                if (left.slot != right.slot) {
+                  return left.slot < right.slot;
+                }
+                return left.subject < right.subject;
               });
     for (SnapshotAttachment& attachment : object.attachments) {
       std::sort(attachment.claims.begin(), attachment.claims.end(), claim_less);
@@ -411,13 +437,57 @@ void canonicalise(TopologySnapshot& snapshot) {
   }
 }
 
+/// Every entry of a snapshot starts with an identity of this many bytes.
+constexpr std::size_t kSmallestEntryBytes = 16;
+
+/// True when every top level collection is strictly ascending by identity,
+/// which is how the encoder writes it.
+bool in_canonical_order(const TopologySnapshot& snapshot) {
+  auto ascending = [](const auto& entries, auto precedes) {
+    for (std::size_t index = 1; index < entries.size(); ++index) {
+      if (!precedes(entries[index - 1], entries[index])) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return ascending(snapshot.objects,
+                   [](const SnapshotObject& left, const SnapshotObject& right) { return left.id < right.id; }) &&
+         ascending(snapshot.endpoints,
+                   [](const SnapshotEndpoint& left, const SnapshotEndpoint& right) { return left.id < right.id; }) &&
+         ascending(snapshot.ports,
+                   [](const SnapshotPort& left, const SnapshotPort& right) { return left.port < right.port; }) &&
+         ascending(snapshot.fenced_sessions,
+                   [](const SnapshotFencedSession& left, const SnapshotFencedSession& right) {
+                     return left.source != right.source ? left.source < right.source
+                                                        : left.incarnation < right.incarnation;
+                   }) &&
+         ascending(snapshot.fenced_objects, [](const SnapshotFencedObject& left, const SnapshotFencedObject& right) {
+           return left.object < right.object;
+         });
+}
+
 std::vector<std::byte> encode_snapshot_bytes(const TopologySnapshot& source,
                                              bool include_registry,
                                              const Limits& limits) {
   TopologySnapshot snapshot = source;
   canonicalise(snapshot);
 
+  // One encoder has a ceiling that a large graph exceeds. Every element is
+  // encoded on its own, so the image is complete whatever its size.
+  std::vector<std::byte> image;
+  bool complete = true;
   Encoder encoder;
+  auto drain = [&] {
+    if (!encoder.ok()) {
+      complete = false;
+      return;
+    }
+    const std::span<const std::byte> piece = encoder.view();
+    image.insert(image.end(), piece.begin(), piece.end());
+    encoder.clear();
+  };
+
   encoder.u32(snapshot.format_version);
   if (include_registry) {
     encoder.id128(snapshot.registry.value());
@@ -429,14 +499,17 @@ std::vector<std::byte> encode_snapshot_bytes(const TopologySnapshot& source,
   encoder.u32(static_cast<std::uint32_t>(snapshot.objects.size()));
   for (const SnapshotObject& object : snapshot.objects) {
     encode_object(encoder, object, limits);
+    drain();
   }
   encoder.u32(static_cast<std::uint32_t>(snapshot.endpoints.size()));
   for (const SnapshotEndpoint& endpoint : snapshot.endpoints) {
     encode_endpoint(encoder, endpoint, limits);
+    drain();
   }
   encoder.u32(static_cast<std::uint32_t>(snapshot.ports.size()));
   for (const SnapshotPort& port : snapshot.ports) {
     encode_port(encoder, port, limits);
+    drain();
   }
   encoder.u32(static_cast<std::uint32_t>(snapshot.fenced_sessions.size()));
   for (const SnapshotFencedSession& session : snapshot.fenced_sessions) {
@@ -444,20 +517,26 @@ std::vector<std::byte> encode_snapshot_bytes(const TopologySnapshot& source,
     encoder.u64(session.incarnation.value);
     encoder.u64(session.fenced_by.value);
     encoder.u64(session.claims);
+    drain();
   }
   encoder.u32(static_cast<std::uint32_t>(snapshot.fenced_objects.size()));
   for (const SnapshotFencedObject& object : snapshot.fenced_objects) {
     encoder.id128(object.object.value());
     encoder.u64(object.current_incarnation.value);
     encoder.u64(object.fenced_claims);
+    drain();
   }
-  return encoder.take();
+  drain();
+  if (!complete) {
+    return {};
+  }
+  return image;
 }
 
 } // namespace
 
 std::vector<std::byte> TopologySnapshot::encode() const {
-  return encode_snapshot_bytes(*this, true, Limits{});
+  return encode_snapshot_bytes(*this, true, encoding_limits());
 }
 
 Digest256 TopologySnapshot::digest() const {
@@ -466,7 +545,7 @@ Digest256 TopologySnapshot::digest() const {
 }
 
 Digest256 TopologySnapshot::graph_digest() const {
-  const std::vector<std::byte> bytes = encode_snapshot_bytes(*this, false, Limits{});
+  const std::vector<std::byte> bytes = encode_snapshot_bytes(*this, false, encoding_limits());
   return sha256(bytes);
 }
 
@@ -522,7 +601,8 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
   }
 
   std::uint32_t object_count = 0;
-  if (!in.u32(object_count) || object_count > limits.max_snapshot_entries) {
+  if (!in.u32(object_count) || object_count > limits.max_snapshot_entries ||
+      object_count > in.remaining() / kSmallestEntryBytes) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore, "snapshot object count is out of bounds");
   }
   staged.objects.reserve(object_count);
@@ -535,7 +615,8 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
   }
 
   std::uint32_t endpoint_count = 0;
-  if (!in.u32(endpoint_count) || endpoint_count > limits.max_snapshot_entries) {
+  if (!in.u32(endpoint_count) || endpoint_count > limits.max_snapshot_entries ||
+      endpoint_count > in.remaining() / kSmallestEntryBytes) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore, "snapshot endpoint count is out of bounds");
   }
   staged.endpoints.reserve(endpoint_count);
@@ -548,7 +629,8 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
   }
 
   std::uint32_t port_count = 0;
-  if (!in.u32(port_count) || port_count > limits.max_snapshot_entries) {
+  if (!in.u32(port_count) || port_count > limits.max_snapshot_entries ||
+      port_count > in.remaining() / kSmallestEntryBytes) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore, "snapshot port count is out of bounds");
   }
   staged.ports.reserve(port_count);
@@ -561,7 +643,8 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
   }
 
   std::uint32_t fenced_session_count = 0;
-  if (!in.u32(fenced_session_count) || fenced_session_count > limits.max_snapshot_entries) {
+  if (!in.u32(fenced_session_count) || fenced_session_count > limits.max_snapshot_entries ||
+      fenced_session_count > in.remaining() / kSmallestEntryBytes) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore, "snapshot fenced session count is out of bounds");
   }
   staged.fenced_sessions.reserve(fenced_session_count);
@@ -575,7 +658,8 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
   }
 
   std::uint32_t fenced_object_count = 0;
-  if (!in.u32(fenced_object_count) || fenced_object_count > limits.max_snapshot_entries) {
+  if (!in.u32(fenced_object_count) || fenced_object_count > limits.max_snapshot_entries ||
+      fenced_object_count > in.remaining() / kSmallestEntryBytes) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore, "snapshot fenced object count is out of bounds");
   }
   staged.fenced_objects.reserve(fenced_object_count);
@@ -587,6 +671,10 @@ Outcome<TopologySnapshot> decode_snapshot(std::span<const std::byte> data, const
     staged.fenced_objects.push_back(element);
   }
 
+  if (!in_canonical_order(staged)) {
+    return make_error<TopologySnapshot>(ErrorCode::CorruptStore,
+                                        "snapshot entries are duplicated or out of canonical order");
+  }
   if (!in.done()) {
     return make_error<TopologySnapshot>(ErrorCode::CorruptStore,
                                         "snapshot carries " + std::to_string(in.remaining()) + " trailing bytes");

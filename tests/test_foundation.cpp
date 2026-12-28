@@ -170,7 +170,6 @@ CR_TEST_CASE(codec, bounds_are_enforced) {
   std::string text;
   CR_CHECK(!decoder.string(text, 10));
 
-  Decoder short_buffer;
   Decoder probe;
   const std::vector<std::byte> tiny = {std::byte{1}, std::byte{2}};
   probe.reset(bytes_of(tiny));

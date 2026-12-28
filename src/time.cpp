@@ -23,7 +23,7 @@ void civil_from_days(std::int64_t days, std::int64_t& year, unsigned& month, uns
   const std::uint64_t doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100));
   const std::uint64_t mp = ((5 * doy) + 2) / 153;
   day = static_cast<unsigned>(doy - (((153 * mp) + 2) / 5) + 1);
-  month = static_cast<unsigned>(mp + (mp < 10 ? 3 : -9));
+  month = static_cast<unsigned>(mp < 10 ? mp + 3 : mp - 9);
   year = y + (month <= 2 ? 1 : 0);
 }
 

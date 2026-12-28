@@ -99,6 +99,10 @@ Outcome<std::unique_ptr<Client>> Client::Connect(const ClientOptions& options) {
       return make_error<std::unique_ptr<Client>>(got_payload.error());
     }
   }
+  if (!payload_matches_header(header, payload)) {
+    return make_error<std::unique_ptr<Client>>(ErrorCode::ProtocolViolation,
+                                               "the frame payload checksum does not match");
+  }
   if (type == MessageType::Failure) {
     Decoder decoder(payload);
     Error error;
@@ -107,6 +111,10 @@ Outcome<std::unique_ptr<Client>> Client::Connect(const ClientOptions& options) {
     }
     return make_error<std::unique_ptr<Client>>(ErrorCode::ProtocolViolation,
                                                "the registry refused the greeting");
+  }
+  if (request_id != 0) {
+    return make_error<std::unique_ptr<Client>>(ErrorCode::ProtocolViolation,
+                                               "the greeting does not answer the one that was sent");
   }
   if (type != MessageType::HelloAck || !decode_hello(payload, options.limits, client->impl_->hello)) {
     return make_error<std::unique_ptr<Client>>(ErrorCode::ProtocolViolation,
@@ -135,15 +143,22 @@ Outcome<Frame> Client::request(MessageType type, std::span<const std::byte> payl
   if (request_frame.empty()) {
     return make_error<Frame>(ErrorCode::CapacityExceeded, "the request does not fit in one frame");
   }
+  // After an exchange that broke off, the stream still holds, or will hold, the
+  // rest of it. Nothing on it can be told from an answer to a later question,
+  // so the connection ends here and later requests are refused with Closed.
+  auto broken_off = [this](Error error) {
+    Close();
+    return make_error<Frame>(std::move(error));
+  };
   Outcome<void> sent = impl_->socket.send_all(request_frame);
   if (!sent.has_value()) {
-    return make_error<Frame>(sent.error());
+    return broken_off(sent.error());
   }
 
   std::array<std::byte, kFrameHeaderBytes> header{};
   Outcome<void> got_header = impl_->socket.receive_exact(header);
   if (!got_header.has_value()) {
-    return make_error<Frame>(got_header.error());
+    return broken_off(got_header.error());
   }
   MessageType response_type = MessageType::Failure;
   std::uint64_t response_id = 0;
@@ -151,18 +166,21 @@ Outcome<Frame> Client::request(MessageType type, std::span<const std::byte> payl
   Outcome<void> decoded = decode_frame_header(header, impl_->options.limits.max_frame_payload_bytes,
                                               response_type, response_id, payload_bytes);
   if (!decoded.has_value()) {
-    return make_error<Frame>(decoded.error());
+    return broken_off(decoded.error());
   }
   std::vector<std::byte> response_payload(payload_bytes, std::byte{0});
   if (payload_bytes != 0) {
     Outcome<void> got_payload = impl_->socket.receive_exact(response_payload);
     if (!got_payload.has_value()) {
-      return make_error<Frame>(got_payload.error());
+      return broken_off(got_payload.error());
     }
   }
+  if (!payload_matches_header(header, response_payload)) {
+    return broken_off(Error(ErrorCode::ProtocolViolation, "the frame payload checksum does not match"));
+  }
   if (response_id != request_id) {
-    return make_error<Frame>(ErrorCode::ProtocolViolation,
-                             "the reply identifier does not match the request that was sent");
+    return broken_off(Error(ErrorCode::ProtocolViolation,
+                            "the reply identifier does not match the request that was sent"));
   }
   if (response_type == MessageType::Failure) {
     Decoder decoder(response_payload);

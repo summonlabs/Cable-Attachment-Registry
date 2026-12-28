@@ -14,10 +14,12 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "cable_registry/authority.hpp"
 #include "cable_registry/codec.hpp"
+#include "cable_registry/digest.hpp"
 #include "cable_registry/evidence.hpp"
 #include "cable_registry/identity.hpp"
 #include "cable_registry/ids.hpp"
@@ -43,6 +45,41 @@ struct Attestation {
   bool asserted_in_lifetime = false;
 };
 
+struct SubjectValue;
+struct LifecycleValue;
+struct ReincarnationValue;
+
+/// True for the record kinds whose superseded records appear in an object's
+/// history. Only those keep the value next to the attestation.
+template <class T>
+inline constexpr bool kHistoryKeepsValue = std::is_same_v<T, SubjectValue> || std::is_same_v<T, LifecycleValue> ||
+                                           std::is_same_v<T, ReincarnationValue>;
+
+/// A record that lost its claim key, together with what it asserted. Without
+/// the value a history answer could only guess what the record said.
+template <class T>
+struct SupersededRecord : Attestation {
+  T value{};
+  /// False when the value was not kept, or was not part of the state image the
+  /// record was recovered from.
+  bool value_known = false;
+};
+
+template <class T>
+[[nodiscard]] SupersededRecord<T> superseded_record(const Attestation& meta, const T* value) {
+  SupersededRecord<T> record;
+  static_cast<Attestation&>(record) = meta;
+  if constexpr (kHistoryKeepsValue<T>) {
+    if (value != nullptr) {
+      record.value = *value;
+      record.value_known = true;
+    }
+  } else {
+    (void)value;
+  }
+  return record;
+}
+
 /// A claim key's winning record plus a bounded, generation ordered ring of the
 /// records it superseded. The ring keeps the highest generations, so its
 /// contents are a function of the record set rather than its arrival order.
@@ -50,7 +87,7 @@ template <class T>
 struct Folded {
   Attestation meta;
   T value{};
-  std::vector<Attestation> superseded;
+  std::vector<SupersededRecord<T>> superseded;
   std::uint32_t history_dropped = 0;
 };
 
@@ -66,6 +103,11 @@ struct SessionRecord {
   Generation high_water{};
   bool live = false;
   bool closed = false;
+  /// The authority this incarnation was opened with. The source record keeps
+  /// only the descriptor of the newest incarnation. Not known for a replaced
+  /// incarnation of a store that was compacted by an older version.
+  Authority authority{};
+  bool authority_known = false;
   std::uint64_t accepted = 0;
   std::uint64_t refused = 0;
   std::uint64_t duplicates = 0;
@@ -169,8 +211,10 @@ struct RegistryState {
   return source->second.current_incarnation > key.incarnation;
 }
 
-/// The canonical incarnation of a physical object: one plus the highest target
-/// asserted by a non-fenced reincarnation record.
+/// The canonical incarnation of a physical object: the highest target asserted
+/// by any reincarnation record, or one. A replacement is a physical fact: it
+/// survives the fencing of the source incarnation that reported it, because
+/// otherwise claims about the replaced unit would bind to its successor.
 [[nodiscard]] ObjectIncarnation object_incarnation_of(const RegistryState& state, const ObjectId& object);
 
 /// True when the object has at least one registration record.
@@ -202,11 +246,13 @@ void encode_state(Encoder& out, const RegistryState& state, const Limits& limits
 /// store never claims that its records are fresh.
 void clear_volatile(RegistryState& state);
 
-/// Canonical image of the accepted evidence set. It contains only fields that
-/// are functions of the evidence: no receive timestamps, no liveness, no
-/// lifetime flags, no registry identity. Two registries that accepted the same
-/// records produce the same bytes whatever order the records arrived in.
-void encode_provenance_image(Encoder& out, const RegistryState& state, const Limits& limits);
+/// Hashes the canonical image of the accepted evidence set. It contains only
+/// fields that are functions of the evidence: no receive timestamps, no
+/// liveness, no lifetime flags, no registry identity. Two registries that
+/// accepted the same records hash the same bytes whatever order the records
+/// arrived in. The image is hashed in pieces, so its size is not bounded by the
+/// ceiling of one encoder. False when a record could not be encoded.
+[[nodiscard]] bool hash_provenance_image(Sha256& out, const RegistryState& state, const Limits& limits);
 
 } // namespace cable_registry::detail
 

@@ -54,7 +54,8 @@ class Socket {
   /// stops without anyone having to cancel a blocked call from another thread —
   /// which is not portable and, on Windows, does not work for a blocked
   /// receive at all. @p poll_ms is an I/O multiplexing interval, not a session
-  /// deadline: a transfer that keeps making progress is never cut short.
+  /// deadline: a transfer that keeps making progress is never cut short, so a
+  /// send gives up on @p stop only when the peer took nothing for one slice.
   Outcome<void> send_all(std::span<const std::byte> data, const std::atomic<bool>& stop, int poll_ms);
   Outcome<void> receive_exact(std::span<std::byte> buffer, const std::atomic<bool>& stop, int poll_ms);
 
@@ -73,6 +74,16 @@ class Socket {
 
   /// Sends a single wakeup byte. Used with make_pair().
   Outcome<void> wake();
+
+  /// Makes every later call on this socket return instead of waiting inside the
+  /// operating system. The interruptible variants need it: a blocking send
+  /// waits until the peer took the whole chunk, however little space the
+  /// readiness check found.
+  Outcome<void> set_nonblocking();
+
+  /// Ends the sending direction. The peer reads what was sent and then the end
+  /// of the stream.
+  void finish_sending() noexcept;
 
   /// Wakes every blocked call on this socket in both directions. Safe to call
   /// from another thread.

@@ -76,6 +76,11 @@ bool parse_hex_id(std::string_view text, Id128& out) noexcept {
   if (count != digits.size()) {
     return false;
   }
+  // Either no separator at all or all four of them. With only some of them the
+  // later ones no longer stand between the canonical groups.
+  if (position != 32 && position != 36) {
+    return false;
+  }
   std::uint64_t hi = 0;
   std::uint64_t lo = 0;
   for (std::size_t index = 0; index < 16; ++index) {
